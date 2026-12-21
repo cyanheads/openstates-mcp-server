@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-21
+
+All ten tools accept a per-call Open States API key so callers can use their own quota when the shared budget runs out.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-21 · ⚠️ Breaking
 
 Bill votes carry voting-body metadata, and event agendas carry linked record IDs.
