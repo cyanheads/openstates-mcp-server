@@ -26,7 +26,7 @@ State legislatures through Open States: bills, votes, legislators, committees, a
 | Committee | `ocd-organization/<uuid>` | openstates_search_committees or a linked committee on an agenda | openstates_get_committee as `committee_id` or the parent filter for subcommittees |
 | Event | `ocd-event/<uuid>` | openstates_search_events | openstates_get_event |
 
-A person ID is stable across sessions. A bill's IDs are not: a bill reintroduced next session gets a new identifier and a new OCD ID.
+A person ID is stable across sessions. A bill reintroduced next session gets a new OCD ID even if the legislature reuses its identifier.
 
 ## Gates
 
@@ -57,13 +57,15 @@ A person ID is stable across sessions. A bill's IDs are not: a bill reintroduced
 
 **Compare states with full-text search, one state at a time.** Subject tags are each state's own scraper vocabulary. California's are run-together phrases (`housingdevelopmentapprovals`) and Washington assigns none, so a subject filter does not carry across states. Run the same query per jurisdiction with each state's own session pinned, and compare outcomes through action classifications.
 
-**Spend upstream requests deliberately.** Every uncached call draws on the server's daily request budget (250 by default, shared by every caller of the server) and on Open States' cap of about 10 requests a minute. An identical call you repeat within minutes is served from cache and costs nothing.
+**Spend upstream requests deliberately.** Every upstream attempt counts against the active key. Only the server key draws on the shared daily budget (250 by default). All tools accept optional openstatesApiKey to use your own quota. Omit it or leave it blank for the server key. The jurisdiction resource always uses the server key. Cache hits cost nothing and do not validate a key.
 
-- Scan at 20 per page, and fold related data in with include rather than follow-up calls. The default openstates_list_jurisdictions call and a people search with org_classification legislature each cost at least two requests.
+Use only trusted clients and servers. Clients may retain arguments, and the configured API endpoint receives the key. For invalid_api_key, correct or omit the key. The server never retries a rejected key with its own.
+
+- Scan at 20 per page, and fold related data in with include rather than follow-up calls. On a cold cache, the default openstates_list_jurisdictions call and a people search with org_classification legislature each need at least two requests to complete.
 - Size a multi-state sweep or a full roster scan before starting it.
 - A per-minute rate-limit error from Open States clears within a minute: wait as long as it says, then retry once.
-- An Open States hourly or daily cap clears at the next UTC hour or day boundary, and retryAfter says how many seconds remain. Retrying sooner fails: stop and report what you have.
-- A daily-budget error is the server's own cap and states when it resets; retrying sooner fails. Stop and report what you have.
+- An Open States hourly or daily cap clears at the next UTC hour or day boundary. When present, retryAfter gives the remaining seconds. If the reset is unknown, stop and report what you have.
+- A daily-budget error names the server’s reset time. Wait or supply your own openstatesApiKey.
 
 ## Workflows
 

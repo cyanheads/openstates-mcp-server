@@ -100,8 +100,12 @@ describe('no API key leakage in tool output', () => {
 
   it('searchBills result does not contain the API key', async () => {
     const ctx = createMockContext({ errors: searchBills.errors });
-    const input = searchBills.input.parse({ jurisdiction: 'wa' });
+    const input = searchBills.input.parse({ jurisdiction: 'wa', openstatesApiKey: FAKE_API_KEY });
     const result = await searchBills.handler(input, ctx);
+    const { getOpenStatesApiService } = await import('@/services/openstates/openstates-service.js');
+    expect(getOpenStatesApiService).toHaveBeenLastCalledWith(FAKE_API_KEY);
+    expect(mockSvc.searchBills).toHaveBeenCalledOnce();
+    assertNoSecretIn(mockSvc.searchBills?.mock.calls, 'bill query parameters');
     assertNoSecretIn(result, 'searchBills result');
     const blocks = searchBills.format!(result);
     assertNoSecretIn(blocks, 'searchBills format output');

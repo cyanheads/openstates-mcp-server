@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
@@ -17,6 +18,7 @@ export const getCommittee = tool('openstates_get_committee', {
     'Fetch committee detail by OCD organization ID. Returns name, classification, and membership roster when include=memberships is requested. Experimental — not all states have committee data in Open States. Obtain the committee_id from openstates_search_committees.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
+    openstatesApiKey,
     committee_id: z
       .string()
       .min(1)
@@ -71,6 +73,13 @@ export const getCommittee = tool('openstates_get_committee', {
   }),
   errors: [
     {
+      reason: 'invalid_api_key',
+      code: JsonRpcErrorCode.Unauthorized,
+      when: 'Open States rejected the supplied openstatesApiKey.',
+      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'Committee ID does not exist in Open States.',
@@ -90,7 +99,7 @@ export const getCommittee = tool('openstates_get_committee', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -99,7 +108,7 @@ export const getCommittee = tool('openstates_get_committee', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService();
+    const svc = getOpenStatesApiService(input.openstatesApiKey);
     const committee = await svc
       .getCommittee(
         input.committee_id,

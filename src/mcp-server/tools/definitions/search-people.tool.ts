@@ -12,6 +12,7 @@ import {
   markdownImage,
   markdownLink,
 } from '@cyanheads/mcp-ts-core/utils';
+import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
@@ -30,6 +31,7 @@ export const searchPeople = tool('openstates_search_people', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
+      openstatesApiKey,
       jurisdiction: z
         .string()
         .min(1)
@@ -237,6 +239,13 @@ export const searchPeople = tool('openstates_search_people', {
   },
   errors: [
     {
+      reason: 'invalid_api_key',
+      code: JsonRpcErrorCode.Unauthorized,
+      when: 'Open States rejected the supplied openstatesApiKey.',
+      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
       when: 'Open States did not answer within the per-request timeout — the query is too broad.',
@@ -256,7 +265,7 @@ export const searchPeople = tool('openstates_search_people', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -265,7 +274,7 @@ export const searchPeople = tool('openstates_search_people', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService();
+    const svc = getOpenStatesApiService(input.openstatesApiKey);
     const result = await svc
       .searchPeople(
         {

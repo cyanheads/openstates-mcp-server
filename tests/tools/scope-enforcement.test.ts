@@ -7,11 +7,15 @@
  * @module tests/tools/scope-enforcement.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getJurisdiction } from '@/mcp-server/tools/definitions/get-jurisdiction.tool.js';
 import { searchBills } from '@/mcp-server/tools/definitions/search-bills.tool.js';
 import { searchPeople } from '@/mcp-server/tools/definitions/search-people.tool.js';
-import { initOpenStatesApiService } from '@/services/openstates/openstates-service.js';
+import {
+  initOpenStatesApiService,
+  shutdownOpenStatesApiService,
+} from '@/services/openstates/openstates-service.js';
 
 /**
  * Both tools enforce the same class of rule and, since #45 converged them on a cross-field
@@ -138,41 +142,128 @@ const SCOPE_SUITES = [
   },
 ] as const;
 
+const washington = 'ocd-jurisdiction/country:us/state:wa/government';
+const fetchSpy = vi.fn(async (url: string) => {
+  if (new URL(url).pathname.startsWith('/jurisdictions/')) {
+    return Response.json({
+      id: washington,
+      name: 'Washington',
+      classification: 'state',
+      url: 'https://leg.wa.gov',
+      latest_bill_update: '2025-01-14',
+      latest_people_update: '2025-01-13',
+      legislative_sessions: [],
+    });
+  }
+  return Response.json({
+    results: [],
+    pagination: { page: 1, per_page: 10, max_page: 1, total_items: 0 },
+  });
+});
+
+beforeEach(() => {
+  fetchSpy.mockClear();
+  vi.stubGlobal('fetch', fetchSpy);
+
+  // The real service, not a mocked accessor — the instrumentation sits at the HTTP boundary, so
+  // anything that slips past the schema and the handler is recorded as a request.
+  initOpenStatesApiService(
+    {} as Parameters<typeof initOpenStatesApiService>[0],
+    {} as Parameters<typeof initOpenStatesApiService>[1],
+    {
+      apiKey: 'test-key',
+      apiBaseUrl: 'https://v3.openstates.org',
+      dailyRequestBudget: 250,
+      requestTimeoutMs: 45_000,
+      totalRequestBudgetMs: 90_000,
+    },
+  );
+});
+
+afterEach(() => {
+  shutdownOpenStatesApiService();
+  vi.unstubAllGlobals();
+});
+
+describe('scope through tool dispatch', () => {
+  // Dispatch accepts raw arguments. The definition's inferred input type only names canonical keys.
+  const dispatch = (tool: Parameters<typeof runToolContract>[0], args: Record<string, unknown>) =>
+    runToolContract(tool, args);
+
+  it.each(['WA', 'Washington', washington])(
+    'keeps the jurisdiction and include for %s',
+    async (id) => {
+      const include = ['legislative_sessions'];
+      const canonical = await dispatch(getJurisdiction, { jurisdiction_id: id, include });
+      expect(canonical.structuredContent).toMatchObject({
+        id: washington,
+        legislative_sessions: [],
+      });
+      expect(canonical.content).toMatchObject([{ text: expect.stringContaining('Washington') }]);
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+        `https://v3.openstates.org/jurisdictions/${encodeURIComponent(id)}?include=legislative_sessions`,
+      );
+      expect(await dispatch(getJurisdiction, { jurisdiction: id, include })).toEqual(canonical);
+      expect(fetchSpy.mock.calls[1]?.[0]).toBe(fetchSpy.mock.calls[0]?.[0]);
+    },
+  );
+
+  it('accepts a full-text search as the only scope', async () => {
+    const canonical = await runToolContract(searchBills, { q: 'housing' });
+    expect(canonical.structuredContent).toMatchObject({
+      results: [],
+      appliedFilters: { q: 'housing' },
+    });
+    expect(JSON.stringify(canonical.content)).toContain('housing');
+    expect(fetchSpy.mock.calls[0]?.[0]).toContain('q=housing');
+    expect(await dispatch(searchBills, { query: 'housing' })).toEqual(canonical);
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe(fetchSpy.mock.calls[0]?.[0]);
+  });
+
+  describe.each([
+    { tool: getJurisdiction, alias: 'jurisdiction', target: 'jurisdiction_id' },
+    { tool: searchBills, alias: 'query', target: 'q' },
+  ])('$alias as $target', ({ tool, alias, target }) => {
+    it('advertises only the canonical field', () => {
+      expect(tool.input.shape).toHaveProperty(target);
+      expect(tool.input.shape).not.toHaveProperty(alias);
+    });
+
+    it('validates an empty string against the canonical field', async () => {
+      const result = await dispatch(tool, { [alias]: '' });
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            message: expect.stringContaining(`${target}: Too small`),
+            data: { reason: 'invalid_arguments' },
+          },
+        },
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it.each(['WA', 'TX'])('rejects the alias alongside a canonical value of %s', async (value) => {
+      const result = await dispatch(tool, { [alias]: 'WA', [target]: value });
+      const hint = `${alias} is an alias of ${target}`;
+      expect(result).toMatchObject({
+        isError: true,
+        structuredContent: {
+          error: {
+            data: {
+              reason: 'invalid_arguments',
+              recovery: { hint: expect.stringContaining(hint) },
+            },
+          },
+        },
+      });
+      expect(JSON.stringify(result.content)).toContain(hint);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+});
+
 describe.each(SCOPE_SUITES)('no effectively-unscoped $tool call reaches the API', (suite) => {
-  let fetchSpy: ReturnType<typeof vi.fn>;
-
-  beforeEach(() => {
-    fetchSpy = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            results: [],
-            pagination: { page: 1, per_page: 10, max_page: 1, total_items: 0 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-    );
-    vi.stubGlobal('fetch', fetchSpy);
-
-    // The real service, not a mocked accessor — the instrumentation sits at the HTTP boundary, so
-    // anything that slips past the schema and the handler is recorded as a request.
-    initOpenStatesApiService(
-      {} as Parameters<typeof initOpenStatesApiService>[0],
-      {} as Parameters<typeof initOpenStatesApiService>[1],
-      {
-        apiKey: 'test-key',
-        apiBaseUrl: 'https://v3.openstates.org',
-        dailyRequestBudget: 250,
-        requestTimeoutMs: 45_000,
-        totalRequestBudgetMs: 90_000,
-      } as Parameters<typeof initOpenStatesApiService>[2],
-    );
-  });
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
   /**
    * Positive control. Without it, a zero-request result would also be what a stub that never
    * intercepts anything produces.

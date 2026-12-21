@@ -1163,6 +1163,162 @@ describe('listJurisdictions — complete-inventory two-page merge', () => {
 // shared fetchJson chokepoint every method reaches.
 // --------------------------------------------------------------------------
 
+describe('request credentials', () => {
+  beforeEach(() => {
+    initOpenStatesApiService(fakeAppConfig, fakeStorage, {
+      ...fakeServerConfig,
+      dailyRequestBudget: 1,
+    });
+  });
+  afterEach(() => {
+    shutdownOpenStatesApiService();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('shares public results by URL and charges only misses with the configured key', async () => {
+    const ctx = createMockContext();
+    const fetchMock = vi.fn(async () => jsonResponse(200, { id: 'wa' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await getOpenStatesApiService().getJurisdiction('wa', undefined, ctx);
+    await getOpenStatesApiService().getJurisdiction('wa', undefined, ctx);
+    await expect(
+      getOpenStatesApiService().getJurisdiction('or', undefined, ctx),
+    ).rejects.toMatchObject({
+      data: { reason: 'rate_limited' },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, 'caller-sentinel'])('refuses redirects with key %s', async (key) => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.redirect('https://elsewhere.example', 307),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      getOpenStatesApiService(key).getJurisdiction('wa', undefined, createMockContext()),
+    ).rejects.toMatchObject({ data: { status: 307 } });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[1].redirect).toBe('manual');
+  });
+
+  it('keeps the caller key on retry and spends the one server slot only on the first shared attempt', async () => {
+    vi.useFakeTimers();
+    // Web Crypto's asynchronous URL digest runs outside the fake clock on Node.
+    const firstCallerAttempt = Promise.withResolvers<void>();
+    const firstServerAttempt = Promise.withResolvers<void>();
+    const fetchMock = vi
+      .fn(async (_url: string, _init: RequestInit) => {
+        firstServerAttempt.resolve();
+        return jsonResponse(503, { detail: 'unavailable' });
+      })
+      .mockImplementationOnce(async () => {
+        firstCallerAttempt.resolve();
+        return jsonResponse(503, { detail: 'caller-sentinel' });
+      })
+      .mockResolvedValueOnce(jsonResponse(200, { id: 'wa' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const ctx = createMockContext();
+    const pending = getOpenStatesApiService('caller-sentinel').getJurisdiction(
+      'wa',
+      undefined,
+      ctx,
+    );
+    await firstCallerAttempt.promise;
+    await vi.advanceTimersByTimeAsync(5000);
+    await expect(pending).resolves.toMatchObject({ id: 'wa' });
+    await getOpenStatesApiService().getJurisdiction('wa', undefined, ctx);
+    const failed = expect(
+      getOpenStatesApiService().getJurisdiction('or', undefined, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'rate_limited' } });
+    await firstServerAttempt.promise;
+    await vi.advanceTimersByTimeAsync(5000);
+    await failed;
+    expect(
+      fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get('X-API-KEY')),
+    ).toEqual(['caller-sentinel', 'caller-sentinel', 'test-key']);
+  });
+
+  it('keeps the supplied key on legislature heads and deep pages', async () => {
+    const fetchMock = vi.fn(async (url: string, _init: RequestInit) => {
+      const page = Number(new URL(url).searchParams.get('page'));
+      return jsonResponse(200, {
+        results: [{ id: 'ocd-person/test', name: 'Test' }],
+        pagination: { page, total_items: 3, per_page: 1, max_page: 3 },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const people = await getOpenStatesApiService('caller-sentinel').searchPeople(
+      { jurisdiction: 'wa', org_classification: 'legislature', page: 3, per_page: 1 },
+      createMockContext(),
+    );
+    expect(people.results).toHaveLength(1);
+    expect(
+      fetchMock.mock.calls.map(([url, init]) => [
+        new URL(url).searchParams.get('page'),
+        new Headers(init.headers).get('X-API-KEY'),
+      ]),
+    ).toEqual([
+      ['1', 'caller-sentinel'],
+      ['1', 'caller-sentinel'],
+      ['3', 'caller-sentinel'],
+    ]);
+  });
+
+  it('rejects escaped reflections before cache writes but preserves unrelated short substrings', async () => {
+    const ctx = createMockContext();
+    const write = vi.spyOn(ctx.state, 'set');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('{"nested":[{"id":"caller-\\u0073entinel"}]}'))
+      .mockResolvedValueOnce(jsonResponse(200, { id: 'ocd-jurisdiction/valid' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      getOpenStatesApiService('caller-sentinel').getJurisdiction('wa', undefined, ctx),
+    ).rejects.toThrow('credential');
+    expect(write).not.toHaveBeenCalled();
+    await expect(
+      getOpenStatesApiService('id').getJurisdiction('wa', undefined, ctx),
+    ).resolves.toEqual({ id: 'ocd-jurisdiction/valid' });
+    expect(write).toHaveBeenCalledOnce();
+    expect(JSON.stringify(write.mock.calls)).not.toContain('caller-sentinel');
+  });
+
+  it('keeps caller keys isolated across concurrent merged inventory pages after budget exhaustion', async () => {
+    const ctx = createMockContext();
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const page = new URL(url).searchParams.get('page');
+      requests.push(`${new Headers(init.headers).get('X-API-KEY')}:${page}`);
+      expect(url).not.toContain('sentinel');
+      return jsonResponse(200, {
+        results: [],
+        pagination: { page: Number(page), max_page: 2, total_items: 2, per_page: 1 },
+      });
+    });
+    await getOpenStatesApiService('  ').getJurisdiction('wa', undefined, ctx);
+    await Promise.all(
+      ['sentinel1', 'sentinel2'].map((key) =>
+        getOpenStatesApiService(key).listJurisdictions(
+          { page: 1, per_page: 1 },
+          createMockContext(),
+        ),
+      ),
+    );
+    await getOpenStatesApiService('sentinel3').getJurisdiction('wa', undefined, ctx);
+    await expect(getOpenStatesApiService().getJurisdiction('or', undefined, ctx)).rejects.toThrow(
+      'openstatesApiKey',
+    );
+    expect(requests.sort()).toEqual([
+      'sentinel1:1',
+      'sentinel1:2',
+      'sentinel2:1',
+      'sentinel2:2',
+      'test-key:null',
+    ]);
+  });
+});
+
 describe('fetchJson — caching and rate-limit fail-fast', () => {
   let ctx: Context;
 

@@ -38,6 +38,7 @@ await createApp({
    * has no use for. `MCP_SESSION_MODE` still overrides when it carries a meaningful value.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   cacheHints: {
     'tools/list': { ttlMs: 3_600_000, cacheScope: 'public' },
     'prompts/list': { ttlMs: 3_600_000, cacheScope: 'public' },
@@ -68,7 +69,7 @@ await createApp({
     '- openstates_search_people with id resolves the person IDs carried by openstates_get_bill sponsorships and openstates_get_committee memberships, several at once.\n' +
     '- openstates_get_legislators_by_location returns a coordinate\'s US Senators and Representative alongside its state legislators; jurisdiction.classification ("state" vs "country") separates the two tiers.\n' +
     '- Committee and event tools are experimental — not all states have coverage.\n' +
-    '- Use include parameter on search and get tools to request related data inline and avoid N+1 follow-up calls.',
+    '- All tools accept optional openstatesApiKey to use your own quota when the shared budget runs out. Omit or leave blank for the server key. Only use trusted clients and servers. Clients may retain arguments and the configured API endpoint receives the key. Cache hits spend no quota and do not validate keys.\n- Use include parameter on search and get tools to request related data inline and avoid N+1 follow-up calls.',
   landing: { requireAuth: false },
   setup(core) {
     const serverConfig = getServerConfig();

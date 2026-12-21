@@ -6,16 +6,19 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
 const JurisdictionIncludeEnum = z.enum(['organizations', 'legislative_sessions', 'latest_runs']);
 
 export const getJurisdiction = tool('openstates_get_jurisdiction', {
   title: 'Get Jurisdiction',
+  inputAliases: { jurisdiction: 'jurisdiction_id' },
   description:
     'Fetch full metadata for a specific jurisdiction including all legislative sessions, their identifiers, and coverage dates. Use when you need to know the exact session identifier for a state before filtering bill searches — session formats vary widely (e.g., "2025", "2025rs", "2025s1"). Jurisdiction IDs follow OCD format: ocd-jurisdiction/country:us/state:{abbr}/government (e.g., ocd-jurisdiction/country:us/state:wa/government). State names (e.g., "Washington") and two-letter abbreviations (e.g., "wa") are also accepted.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
+    openstatesApiKey,
     jurisdiction_id: z
       .string()
       .min(1)
@@ -107,6 +110,13 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
   }),
   errors: [
     {
+      reason: 'invalid_api_key',
+      code: JsonRpcErrorCode.Unauthorized,
+      when: 'Open States rejected the supplied openstatesApiKey.',
+      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'Jurisdiction ID does not exist in Open States.',
@@ -126,7 +136,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -135,7 +145,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService();
+    const svc = getOpenStatesApiService(input.openstatesApiKey);
     const result = await svc
       .getJurisdiction(
         input.jurisdiction_id,

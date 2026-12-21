@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as esc, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
 import { sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { isKnownJurisdiction } from '@/services/openstates/jurisdiction-inventory.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
@@ -78,11 +79,13 @@ const MATCHING_FILTER_KEYS = [
 
 export const searchBills = tool('openstates_search_bills', {
   title: 'Search Bills',
+  inputAliases: { query: 'q' },
   description:
     'Search state legislative bills across all covered US jurisdictions. Supports full-text search, jurisdiction/session filtering, subject tags, sponsor lookups, and sort order. Either jurisdiction or q (full-text) is required, and pairing them is the reliable form — a q-only search spans all 56 jurisdictions and exceeds the upstream timeout for a common term, though a distinctive one still returns quickly. include=sponsorships,actions returns sponsor and action history inline. sort=latest_action_desc surfaces bills currently moving. openstates_get_jurisdiction with include=legislative_sessions returns valid session identifiers for session filtering.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
+      openstatesApiKey,
       jurisdiction: z
         .string()
         .min(1)
@@ -443,6 +446,13 @@ export const searchBills = tool('openstates_search_bills', {
   },
   errors: [
     {
+      reason: 'invalid_api_key',
+      code: JsonRpcErrorCode.Unauthorized,
+      when: 'Open States rejected the supplied openstatesApiKey.',
+      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
       when: 'Open States did not answer within the per-request timeout — the query is too broad.',
@@ -462,7 +472,7 @@ export const searchBills = tool('openstates_search_bills', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -473,7 +483,7 @@ export const searchBills = tool('openstates_search_bills', {
   async handler(input, ctx) {
     const subject = input.subject?.length ? input.subject : undefined;
 
-    const svc = getOpenStatesApiService();
+    const svc = getOpenStatesApiService(input.openstatesApiKey);
     const result = await svc
       .searchBills(
         {

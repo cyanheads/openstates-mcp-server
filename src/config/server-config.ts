@@ -52,7 +52,9 @@ const ServerConfigSchema = z
       .int()
       .min(1)
       .default(FREE_TIER_DAILY_BUDGET)
-      .describe('Maximum upstream Open States requests per rolling 24 hours'),
+      .describe(
+        'Maximum upstream requests using the configured Open States API key per rolling 24 hours',
+      ),
     requestTimeoutMs: z.coerce
       .number()
       .int()

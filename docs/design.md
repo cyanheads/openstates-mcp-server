@@ -12,7 +12,7 @@ Annotations on every tool: `readOnlyHint: true`, `idempotentHint: true`, `openWo
 | `openstates_search_bills` | Search bills by full-text query or jurisdiction/session/filter combination. | `jurisdiction`, `q`, `session`, `chamber`, `subject`, `sponsor`, `sort`, `include` | readOnly, idempotent, openWorld |
 | `openstates_get_bill` | Fetch full bill detail including actions, sponsorships, votes, documents, and versions. | `jurisdiction`, `session`, `bill_id` (or `openstates_id`) | readOnly, idempotent, openWorld |
 | `openstates_search_people` | Search legislators by name, jurisdiction, chamber, or district, or fetch specific people by OCD person ID. | `jurisdiction`, `id`, `name`, `org_classification`, `district`, `include` | readOnly, idempotent, openWorld |
-| `openstates_get_legislators_by_location` | Find legislators representing a given lat/lng coordinate. | `lat`, `lng`, `include` | readOnly, idempotent, openWorld |
+| `openstates_get_legislators_by_location` | Find legislators representing a geographic coordinate. | `latitude`, `longitude`, `include` | readOnly, idempotent, openWorld |
 | `openstates_search_committees` | List committees for a jurisdiction, optionally filtered by chamber or parent. **Experimental — not all states have committee data.** | `jurisdiction`, `classification`, `chamber`, `include` | readOnly, idempotent, openWorld |
 | `openstates_get_committee` | Fetch committee detail including membership roster. **Experimental — not all states have committee data.** | `committee_id` | readOnly, idempotent, openWorld |
 | `openstates_search_events` | Search hearings, floor sessions, and committee meetings in a jurisdiction. **Experimental — most states lack event data.** | `jurisdiction`, `after`, `before`, `require_bills`, `include` | readOnly, idempotent, openWorld |
@@ -98,6 +98,8 @@ An MCP server wrapping the [Open States API v3](https://v3.openstates.org/) — 
 ---
 
 ## Tool Designs
+
+Dispatch accepts `query` for `openstates_search_bills.q` and `jurisdiction` for `openstates_get_jurisdiction.jurisdiction_id`. Each alias has one target. Only the canonical name appears in `tools/list`, and sending both spellings fails validation even when the values match.
 
 ### 1. `openstates_search_bills`
 
@@ -189,7 +191,7 @@ errors: [
     when: 'Open States rejected the request as not found — page is past the last page for this query',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 // The jurisdiction-or-q rule is an input-schema refinement, not a contract entry — it is rejected
@@ -216,6 +218,8 @@ upstream 404s with the valid range, which the tool surfaces before the notice pa
 ---
 
 ### 2. `openstates_get_bill`
+
+A path 404 can mean the session identifier is wrong. The server checks the resolved jurisdiction’s `legislative_sessions` from cache, then makes at most one request with the bill lookup’s key and remaining budget. The check gets up to three seconds and stops by 55 seconds from the start of the lookup to leave room for the client to receive the error. A complete, nonempty list that lacks the exact identifier lets the server name the mismatch and list identifiers by descending start date, undated sessions last. A match or an unavailable or malformed list leaves the original bill error intact. The server never guesses a replacement session or repeats the bill lookup to diagnose a miss.
 
 **Description:** Fetch full detail for a specific state bill. Accepts either the three-part path (`jurisdiction` + `session` + `bill_id`) or a direct OCD bill ID. Use `include` to request votes, actions, sponsorships, documents, and versions in one call rather than searching again.
 
@@ -276,13 +280,13 @@ errors: [
     when: 'openstates_id is not an Open States bill ID — neither "ocd-bill/" followed by a UUID nor a jurisdiction/session/bill_id path.',
     recovery: 'Copy the id field ("ocd-bill/" followed by a UUID) from an openstates_search_bills result and pass it unchanged, or look the bill up with jurisdiction, session, and bill_id instead.' },
   { reason: 'not_found', code: NotFound,
-    when: 'No bill exists at the given OCD bill ID or jurisdiction + session + bill_id path.',
+    when: 'Open States found no bill at this ID or path. For a path, the error lists available sessions if the supplied session is missing from the jurisdiction’s inventory.',
     recovery: 'Find the bill with openstates_search_bills and pass its id as openstates_id. For a jurisdiction + session + bill_id lookup, also confirm the session identifier with openstates_get_jurisdiction (include=legislative_sessions).' },
   { reason: 'upstream_timeout', code: Timeout,
     when: 'Open States did not answer within the per-request timeout.',
     recovery: 'Retry the lookup once; if it repeats, request fewer include values — votes, versions, and documents each enlarge the upstream response.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -345,7 +349,7 @@ errors: [
     when: 'Open States rejected the request as not found — page is past the last page for this query',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 // The jurisdiction-or-id rule is an input-schema refinement, not a contract entry — it is rejected
@@ -404,8 +408,8 @@ High-value constituent lookup — no equivalent in congressgov-mcp-server (which
 **Input schema:**
 | Param | Type | Description |
 |:------|:-----|:------------|
-| `lat` | `number` required | Latitude in decimal degrees (e.g., `47.6062` for Seattle). |
-| `lng` | `number` required | Longitude in decimal degrees (e.g., `-122.3321` for Seattle). |
+| `latitude` | `number` required | Latitude in decimal degrees (e.g., `47.6062` for Seattle). |
+| `longitude` | `number` required | Longitude in decimal degrees (e.g., `-122.3321` for Seattle). |
 | `include` | `array(z.enum(['other_names', 'other_identifiers', 'links', 'sources', 'offices']))` optional | Same include options as people search. Use `offices` to get contact information. |
 
 **Output:**
@@ -448,7 +452,7 @@ errors: [
     when: 'Open States did not answer within the per-request timeout.',
     recovery: 'Retry the lookup once; if it repeats, request fewer include values so the district lookup returns a smaller payload.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -502,7 +506,7 @@ errors: [
     when: 'Open States rejected the request as not found — page is past the last page for this query.',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 // Empty results are NOT an error — return results: [] with pagination.
@@ -533,7 +537,7 @@ errors: [
     when: 'Open States did not answer within the per-request timeout.',
     recovery: 'Retry the lookup once; if it repeats, request fewer include values — memberships is the one that enlarges the upstream response.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -605,7 +609,7 @@ errors: [
     when: 'Open States rejected the request as not found — page is past the last page for this query.',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 // jurisdiction is enforced by the input schema, so no handler-level reason is needed for it.
@@ -661,7 +665,7 @@ errors: [
     when: 'Open States did not answer within the per-request timeout.',
     recovery: 'Retry the lookup once; if it repeats, request fewer include values — agenda and participants each enlarge the upstream response.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -716,7 +720,7 @@ errors: [
     when: 'Open States rejected the request as not found — page is past the last page for this classification.',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -725,7 +729,7 @@ errors: [
 
 ### 10. `openstates_get_jurisdiction`
 
-**Description:** Fetch full metadata for a specific jurisdiction including all legislative sessions, their identifiers, and data export download links. Use when you need to know the exact `session` identifier for a state before filtering bill searches. Jurisdiction IDs follow OCD format: `ocd-jurisdiction/country:us/state:{abbr}/government` (e.g., `ocd-jurisdiction/country:us/state:wa/government`). State names and two-letter abbreviations are also accepted.
+**Description:** Fetch jurisdiction metadata and optionally include legislative sessions, their identifiers and coverage dates. Use this to find the exact `session` identifier before filtering bill searches. Pass an OCD ID such as `ocd-jurisdiction/country:us/state:wa/government`, a state name or a two-letter abbreviation.
 
 **Input schema:**
 | Param | Type | Description |
@@ -758,7 +762,7 @@ errors: [
     when: 'Open States did not answer within the per-request timeout.',
     recovery: 'Retry the lookup once; if it repeats, request fewer include values — legislative_sessions and latest_runs each enlarge the upstream response.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
-    when: "The shared Open States API key reached a request cap — Open States' per-minute or daily limit, or this server's own daily budget.",
+    when: "The active key hit a minute, hour or day cap, or the server spent its daily budget.",
     recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.' },
 ]
 ```
@@ -814,7 +818,9 @@ getJurisdiction(jurisdictionId: string, include?: string[]): Promise<Jurisdictio
 ```
 
 **Internal concerns:**
-- API key injected via `X-API-KEY` header — never logged
+- Every tool accepts an optional single-line ASCII `openstatesApiKey`. Omitted and blank values select the required server key, as does the jurisdiction resource. Each upstream attempt uses the selected key in `X-API-KEY`. A supplied key bypasses only the server budget. A 401 on that key raises `invalid_api_key` without fallback. Correct the key or omit it.
+- Use trusted clients and servers only. Clients may retain arguments and the configured endpoint receives the key. Redirects are refused. Public results are cached by URL within the tenant, so a hit neither spends quota nor verifies a credential.
+- If the service detects a key in the upstream response, it suppresses error detail or rejects the response before caching it. Short keys can overlap with ordinary words in public records, so detection alone cannot establish that an endpoint is trustworthy.
 - Pagination uses page/per_page (1-indexed), not offset
 - `include` arrays passed as repeated query parameters: `?include=sponsorships&include=actions`
 - Use native `fetch` with `withRetry` from `@cyanheads/mcp-ts-core/utils`
@@ -833,6 +839,7 @@ getJurisdiction(jurisdictionId: string, include?: string[]): Promise<Jurisdictio
 |:--------|:---------|:------------|
 | `OPENSTATES_API_KEY` | Yes | API key from [open.pluralpolicy.com](https://open.pluralpolicy.com/accounts/profile/) (free registration) |
 | `OPENSTATES_API_BASE_URL` | No | API base URL. Defaults to `https://v3.openstates.org` |
+| `OPENSTATES_DAILY_REQUEST_BUDGET` | No | Maximum upstream attempts with the server key per rolling 24 hours (default 250). |
 
 ---
 
@@ -840,7 +847,7 @@ getJurisdiction(jurisdictionId: string, include?: string[]): Promise<Jurisdictio
 
 1. **Config** — `server-config.ts` with Zod schema for `OPENSTATES_API_KEY`, base URL
 2. **OpenStatesApiService** — API client with auth, pagination, typed methods, retry
-3. **`openstates_list_jurisdictions`** — Simple list; useful to validate API key during dev
+3. **`openstates_list_jurisdictions`** — Check API access on a cold cache. A cached response cannot confirm that a key works.
 4. **`openstates_get_jurisdiction`** — Jurisdiction detail; needed to discover session IDs
 5. **`openstates_search_bills`** — Core workflow; covers the 80% use case
 6. **`openstates_get_bill`** — Bill detail with full include support
@@ -883,7 +890,7 @@ Default behavior (no includes): returns compact bill records only — identifier
 ```
 user: "who represents 123 Main St, Seattle?"
   → geocode to (47.6062, -122.3321) [external — not in this server]
-  → openstates_get_legislators_by_location(lat, lng, include=offices)
+  → openstates_get_legislators_by_location(latitude, longitude, include=offices)
   → returns: state senators and representatives, plus the US Senators and US Representative
     for that coordinate, + contact info — jurisdiction.classification tells the tiers apart
 ```
@@ -961,7 +968,7 @@ The API requires a valid key — the `test` key is rejected with a 401. Field te
 - **Committee coverage gaps:** Not all states have committee data. Some states have committee structure but no membership data.
 - **Event coverage gaps:** Even fewer states have event/hearing data than committee data.
 - **Session identifier variation:** Each state uses its own session identifier scheme. There is no universal "current session" shorthand — agents must look up valid identifiers via `openstates_get_jurisdiction`.
-- **Shared-key rate caps:** The hosted deployment rations one key across all callers, at 10 requests/minute and 250/day on the default tier. A cap surfaces as a retryable `rate_limited` error carrying `retryAfter`; the 403 returned without a valid key is a separate, non-retryable auth failure.
+- **Rate caps:** The default tier allows 10 requests/minute and 250/day per key. Callers who omit `openstatesApiKey` or leave it blank share the server key and its local budget. A retryable `rate_limited` error identifies the affected key and includes `retryAfter` when the wait is known. Open States returns 403 for a missing key and 401 for a rejected key.
 - **per_page max is 20:** The API's per_page maximum is 20 (default 10). High-volume result sets will require multiple pages; the design surfaces `max_page` and `total_items` so callers can plan pagination.
 - **No vote rollup tool:** Individual vote events are accessible via `include=votes` on bill detail. There is no separate endpoint to search votes by legislator across all bills — constituent vote-tracking queries require fetching bill lists and inspecting vote arrays.
 
@@ -1043,7 +1050,7 @@ GET /bills?jurisdiction=wa&include=sponsorships&include=actions
 | 23 | Fields that arrive as `""` say so in `.describe()`; their types are left alone | Decision 21 fixed how an empty required string *renders*; a client reading `structuredContent` never sees that rendering, and `{"date": ""}` under a description reading `Version date.` is indistinguishable from a malformed record or a dropped field. Every output field Open States sends empty — or that this server's normalization substitutes `''` for when a key is absent — now documents the empty case, with a figure where the rate is high enough to act on (`LegislativeSession.classification` is empty on 299 of 1076 sessions, and 13 jurisdictions carry one on no session at all). Session endpoints additionally say an absent date is unknown rather than ongoing, since every observed one belongs to a session that concluded years ago. Widening the fields to `.nullable()`/`.optional()` and normalizing `""` away was rejected: it discards the difference between a value upstream left blank and a key it never sent, and breaks every client parsing the current contract to fix what is a documentation gap. | 2026-07-31 |
 | 24 | An either/or input rule is enforced by a handler guard with a typed `missing_scope` contract, never by a cross-field `.refine()` — converging `search_people` onto the shape `search_bills` already used | The two tools carry the same class of rule (`jurisdiction`-or-`q`, `jurisdiction`-or-`id`) and rejected the same violation in two incompatible shapes: a `-32007` domain error carrying `data.reason` and `data.recovery.hint` on one, a bare `-32602` `InvalidParams` message string on the other, so a client that parsed one rejection could not parse the other. Which layer advertises the rule is not the tiebreaker — JSON Schema `required` cannot express a choice, so neither form appears in `inputSchema`, and `errors[]` is not on the wire either: `registerTool` ships only `title`, `description`, `inputSchema`, `outputSchema`, and `annotations`, so a contract entry types `ctx.fail` and populates `data.reason` but advertises nothing. Pre-call, both forms reach a client through the tool description alone. What separates them is the failure the caller gets: the typed contract returns `-32007` with `data.reason` and an actionable `data.recovery.hint`, where a refinement carries a message string and can populate neither. That machine-readable rejection is worth more to an agent than a prose message, so `search_people` moved to the guard rather than `search_bills` moving to a refinement. The benefit is narrower than the shape suggests. An MCP SDK client that called `tools/list` caches a validator built from the advertised `outputSchema` — success-only, since that schema is `output.extend(enrichment)` — and `callTool` runs it against any result carrying `structuredContent` without checking `isError`. The typed error envelope cannot satisfy a success schema, so such a client throws `-32602 "Structured content does not match the tool's output schema"` and the caller never reaches `data.reason` or the recovery hint. This hits `search_bills` and `search_people` identically, and every tool here pairing an `output` schema with a typed error; the convergence holds, the payoff does not reach that client. The schema-refinement rejection this decision replaced was *not* affected — it carries no `structuredContent`, so the cached validator never runs and the caller gets a readable `isError` result. So the choice buys structure for clients that do not pre-validate and costs legibility for those that do. The root cause is upstream in the SDK client, tracked at cyanheads/mcp-ts-core#241 (`blocked-by-sdk`) and locally as #46; nothing in this server can widen the advertised schema without changing what every existing client sees. This does not reintroduce what decision 18 removed: that guard covered an unconditionally-required field the schema rejects first, which left its contract entry unreachable; an either/or guard is reachable, since a call carrying neither field is schema-valid and reaches the handler. Field *shape* stays in the schema — `.min(1)` on `id` keeps `{"id": []}` a validation failure, rather than letting an empty array satisfy `!input.id` and issue the unscoped query the rule exists to prevent. | 2026-07-31 |
 | 25 | An either/or input rule is enforced by a cross-field `.refine()` on both tools, and neither declares a `missing_scope` contract entry — reversing decision 24 | Decision 24 rested on two claims that did not survive checking against the running server. First, `errors[]` is not advertised: `registerTool` never forwards `tool.errors`, so a `tools/list` entry carries `name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations`, and `execution` — the string `missing_scope` appears nowhere in the payload. Pre-call, a guard and a refinement are equally invisible, and the tool description is the only surface carrying the rule either way; both tools' descriptions and both scope fields' `.describe()` prose therefore state it. Second, the typed error does not reach a client that lists tools first. An MCP SDK `Client` caches a validator built from the advertised `outputSchema` during `listTools()` and runs it against any result carrying `structuredContent` without checking `isError`. That schema is success-only (`output` extended with `enrichment`), so the error envelope cannot satisfy it: `callTool()` throws `-32602 Structured content does not match the tool's output schema: data must have required property 'results'…`, naming output fields in place of the input mistake the caller actually made. A refinement rejection carries no `structuredContent`, so the cached validator never runs and the caller reads a message that names the missing fields. Since essentially every client lists before calling, the post-call structure decision 24 traded for is unreachable on the path that matters, and what it cost is legibility. Both tools now enforce the rule at the schema edge, `search_bills` drops its `missing_scope` entry, and each tool's refinement message absorbs the recovery text its entry supplied — a refinement can populate no `data.recovery`, so the message is the caller's only instruction. `.min(1)` on every scope field is load-bearing under this form where it was not under a guard: a guard tests falsiness and catches `""`, a refinement tests `!== undefined` and does not, so without it an empty-string `jurisdiction` or `q` would satisfy the rule and issue the unscoped query. That also settles #47 — `{"jurisdiction": ""}` produces the identical `too_small` issue on both tools, where it previously split between a schema rejection on one and a typed `missing_scope` error on the other. The SDK-client behavior remains a live constraint on every other tool here pairing an `output` schema with a typed error contract, tracked as #46 and upstream at cyanheads/mcp-ts-core#241. | 2026-07-31 |
-| 26 | A rate cap is `rate_limited` with `retryable: true` and `retryAfter`, kept out of the in-call retry loop by a composed `isTransient` — not stamped `retryable: false` | The earlier `retryable: false` stamp stopped `withRetry` but rendered as "not retryable", so a caller could not tell a window to wait out from a permanent failure. A cap holds until its fixed UTC window rolls, so retrying inside the call is refused again (and still counted against the key) or sleeps toward the MCP client's request timeout; excluding `RateLimited` from `isTransient` gives one attempt while the wire still says the same call succeeds after `retryAfter`. Open States' 429 and the server's own daily budget guard share the one contract. | 2026-10-28 |
+| 26 | A rate cap is `rate_limited` with `retryable: true` and `retryAfter` when the wait is known. | Retrying inside the call can spend more quota or run past the client's timeout. Excluding `RateLimited` from `isTransient` leaves the next attempt to the caller. The server's budget guard supplies the wait in seconds. An upstream 429 can omit the reset time, in which case recovery says the wait is unknown. | 2026-10-28 |
 | 27 | The jurisdiction resource template is `{+jurisdiction_id}` and the handler decodes the value once | The SDK compiles `{var}` to `[^/,]+`, which cannot route the slash-delimited OCD ID the list tool returns, and passes matched values undecoded, so percent-encoded forms and multi-word names reached upstream as literal `%2F` / `%20`. Reserved expansion matches `.+`; a single decode in the handler (not a `params` transform, which would break `resources/templates/list` serialization) makes every form the tools accept read the same resource, and a malformed escape fails as a validation issue rather than an internal error. | 2026-10-28 |
 | 28 | `get_bill` validates `openstates_id` locally and sends only the canonical route | The value was concatenated into the request path unvalidated, so an incomplete ID spent a shared-key request and returned a `not_found` whose recovery described the other lookup mode. The handler now resolves the value the way the URL builder does, accepts only `ocd-bill/<uuid>` (lowercased) or a three-part `<jurisdiction>/<session>/<bill_id>` path, and rejects the rest as `invalid_openstates_id` with no upstream call; `not_found` is reserved for well-formed IDs and paths upstream does not hold. | 2026-10-28 |
 | 29 | Every upstream string in `content[]` goes through the framework Markdown encoders: `escapeMarkdownInline` for text, `markdownLink`/`markdownImage` for URL fields, session identifiers as code spans; `appliedFilters` renders as JSON in an inline code span; the authored `coverageNote` stays prose | Raw interpolation let upstream text change Markdown structure, so `content[]` did not read back what `structuredContent` carries. | 2026-10-28 |

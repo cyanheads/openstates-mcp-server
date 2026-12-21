@@ -16,7 +16,7 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import {
   defaultIsTransient,
-  fetchWithTimeout,
+  httpErrorFromResponse,
   logger,
   RateLimiter,
   withRetry,
@@ -105,33 +105,39 @@ const BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000;
 /**
  * Rejection text for the daily-budget guard, interpolated with `{waitTime}` by the framework
  * `RateLimiter`. The default template reads as an upstream 429 ("Rate limit exceeded. Please try
- * again in 84213 seconds."), which invites a retry against a cap this server imposes on itself;
- * naming the budget and the env var that raises it gives the caller the only action that works.
+ * again in 84213 seconds."), which obscures the choice to supply a separate key.
  */
 const BUDGET_EXCEEDED_MESSAGE =
-  "This server's own daily Open States request budget is spent — this is a self-imposed cap, not a rejection from Open States. It resets in {waitTime} seconds; retrying before then fails again. Raise it with the OPENSTATES_DAILY_REQUEST_BUDGET environment variable if your API key's tier allows more than the free tier's 250 requests/day.";
+  "This server's own daily Open States request budget is spent — this is a self-imposed cap, not a rejection from Open States. It resets in {waitTime} seconds; retrying before then fails again. On tools, pass your own openstatesApiKey to use its quota. Server operators can raise the budget with the OPENSTATES_DAILY_REQUEST_BUDGET environment variable if your API key's tier allows more than the free tier's 250 requests/day.";
 
 /** One shared-key budget bucket — the hosted deployment rations a single upstream key across all callers. */
 const RATE_LIMIT_KEY = 'openstates:shared-key';
 
-/**
- * Multiplier for the backstop handed to `fetchWithTimeout`'s own timer, kept deliberately later
- * than the service's deadline so the service's always fires first and the helper's never does.
- *
- * The service arms its own deadline (see `fetchAttempt`) rather than delegating to the helper's
- * timer, so expiry is observable on a signal it owns — `deadline.signal.aborted` separates "this
- * client ran out of patience" from "the caller went away" regardless of how the helper classifies
- * the abort it sees. Keeping the helper's timer inert makes the fail-fast path independent of that
- * classification, which has changed across framework versions.
- */
-const FETCH_BACKSTOP_MULTIPLIER = 2;
+/** Require complete tokens for short credentials to avoid matching common substrings. */
+function reflectsCredential(text: string, key: string): boolean {
+  if (key.length >= 8) return text.includes(key);
+  if (!key) return false;
+  for (let i = text.indexOf(key); i >= 0; i = text.indexOf(key, i + 1)) {
+    if (!/\w/u.test(text[i - 1] ?? '') && !/\w/u.test(text[i + key.length] ?? '')) return true;
+  }
+  return false;
+}
 
-/**
- * Statuses with a dedicated single-attempt path in `classifyUpstreamFailure`. Listing them keeps
- * `fetchWithTimeout` from logging an expected, already-handled outcome at `error` severity; the
- * thrown error is unchanged.
- */
-const EXPECTED_UPSTREAM_STATUSES = [429, 504];
+/** Check decoded JSON without recursing on upstream-controlled nesting. */
+function containsCredential(value: unknown, key: string): boolean {
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === 'string' && reflectsCredential(item, key)) return true;
+    if (item && typeof item === 'object') {
+      for (const [field, child] of Object.entries(item)) {
+        if (key.length >= 8 && field.includes(key)) return true;
+        pending.push(child);
+      }
+    }
+  }
+  return false;
+}
 
 /**
  * Which clock ran out on a request, when one did. The two are separately observable and carry
@@ -140,6 +146,32 @@ const EXPECTED_UPSTREAM_STATUSES = [429, 504];
  * exceeding `totalRequestBudgetMs`.
  */
 type TimeoutSource = 'deadline' | 'budget';
+
+/** A single optional check shares the original lookup's clock, including retries and cache I/O. */
+type Diagnostic = { startedAtMs: number };
+const DIAGNOSTIC_TIMEOUT_MS = 3_000;
+// Leave time to deliver the original error before the SDK's default 60 s deadline.
+const DIAGNOSTIC_CUTOFF_MS = 55_000;
+
+/** ContextState has no cancellation parameter. Stop waiting on the individual cache operation
+ * when the diagnostic expires, so a late read can never dispatch another request. */
+async function diagnosticCache<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    return await Promise.race([operation, cancelled.promise]);
+  } catch (cause) {
+    signal.throwIfAborted();
+    if (cause instanceof McpError || (cause instanceof Error && cause.name === 'AbortError')) {
+      throw cause;
+    }
+    throw serviceUnavailable('Session inventory cache unavailable.', { retryable: false });
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
 
 /**
  * Ceiling on the upstream text carried into a client-visible message. Long enough for any bound
@@ -150,7 +182,7 @@ const MAX_DETAIL_LENGTH = 200;
 /**
  * Reads the constraint Open States names when it rejects a request. Every 4xx answers with
  * `{"detail": "invalid page, must be in [1, 1]"}` — the exact bound violated, and the only part of
- * the response worth showing the caller. `fetchWithTimeout` captures the body in
+ * the response worth showing the caller. `httpErrorFromResponse` captures the body in
  * `error.data.body` for server-side use. The client gets the extracted detail in the message.
  *
  * The value is upstream-controlled text bound for a message the framework renders above its own
@@ -161,7 +193,7 @@ const MAX_DETAIL_LENGTH = 200;
  * HTML gateway page, or FastAPI's array-shaped `detail`. Those pass through with the default
  * message rather than being paraphrased into something this client cannot vouch for.
  */
-function upstreamDetail(body: unknown): string | undefined {
+function upstreamDetail(body: unknown, key: string): string | undefined {
   if (typeof body !== 'string' || body.trim() === '') return;
   let parsed: unknown;
   try {
@@ -169,9 +201,9 @@ function upstreamDetail(body: unknown): string | undefined {
   } catch {
     return;
   }
-  if (typeof parsed !== 'object' || parsed === null) return;
-  const detail = (parsed as Record<string, unknown>)['detail'];
-  if (typeof detail !== 'string') return;
+  if (typeof parsed !== 'object' || parsed === null || !('detail' in parsed)) return;
+  const { detail } = parsed;
+  if (typeof detail !== 'string' || reflectsCredential(detail, key)) return;
   const flattened = detail.replace(/\s+/gu, ' ').trim();
   if (flattened === '') return;
   return flattened.length > MAX_DETAIL_LENGTH
@@ -288,37 +320,20 @@ export async function cacheKeyForUrl(url: string): Promise<string> {
   return `${CACHE_KEY_PREFIX}${hex}`;
 }
 
-export class OpenStatesApiService {
+/** Immutable upstream client. Only the configured credential has a local limiter. */
+class OpenStatesClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
-  private readonly rateLimiter: RateLimiter;
-  /** Per-attempt upstream deadline, from `OPENSTATES_REQUEST_TIMEOUT_MS`. */
+  protected readonly rateLimiter: RateLimiter | undefined;
   private readonly requestTimeoutMs: number;
-  /** Wall-clock ceiling across every attempt of one call, from `OPENSTATES_TOTAL_REQUEST_BUDGET_MS`. */
   private readonly totalRequestBudgetMs: number;
 
-  /**
-   * @param dailyRequestBudget - Fail-fast daily request budget for the shared API key. Defaults to
-   *   the configured `OPENSTATES_DAILY_REQUEST_BUDGET` value so a deployment's own setting applies
-   *   without the caller restating it; the explicit parameter stays for direct construction in
-   *   tests, where a small budget makes the guard cheap to exercise.
-   */
-  constructor(
-    appConfig: AppConfig,
-    _storage: StorageService,
-    serverConfig: ServerConfig,
-    dailyRequestBudget: number = serverConfig.dailyRequestBudget,
-  ) {
-    this.baseUrl = serverConfig.apiBaseUrl.replace(/\/$/, '');
-    this.apiKey = serverConfig.apiKey;
-    this.requestTimeoutMs = serverConfig.requestTimeoutMs;
-    this.totalRequestBudgetMs = serverConfig.totalRequestBudgetMs;
-    this.rateLimiter = new RateLimiter(appConfig, logger);
-    this.rateLimiter.configure({
-      maxRequests: dailyRequestBudget,
-      windowMs: BUDGET_WINDOW_MS,
-      errorMessage: BUDGET_EXCEEDED_MESSAGE,
-    });
+  constructor(config: ServerConfig, apiKey: string, rateLimiter?: RateLimiter) {
+    this.baseUrl = config.apiBaseUrl.replace(/\/$/, '');
+    this.apiKey = apiKey;
+    this.requestTimeoutMs = config.requestTimeoutMs;
+    this.totalRequestBudgetMs = config.totalRequestBudgetMs;
+    this.rateLimiter = rateLimiter;
   }
 
   // --- Internal HTTP plumbing ---
@@ -338,34 +353,45 @@ export class OpenStatesApiService {
     return url.toString();
   }
 
-  private async fetchJson<T>(url: string, ctx: Context): Promise<T> {
+  private async fetchJson<T>(url: string, ctx: Context, diagnostic?: Diagnostic): Promise<T> {
     const cacheKey = await cacheKeyForUrl(url);
-    const cached = await ctx.state.get<T>(cacheKey);
-    if (cached !== null) {
-      ctx.log.debug('Cache hit', { path: new URL(url).pathname });
-      return cached;
-    }
+    ctx.signal.throwIfAborted();
+    const budgetMs = diagnostic
+      ? Math.min(
+          DIAGNOSTIC_TIMEOUT_MS,
+          Math.min(this.totalRequestBudgetMs, DIAGNOSTIC_CUTOFF_MS) -
+            (performance.now() - diagnostic.startedAtMs),
+        )
+      : this.totalRequestBudgetMs;
+    if (budgetMs <= 0) throw timeout('No time remains for the session check.');
 
-    // One budget per call, armed before the first attempt. The per-attempt deadline bounds a
-    // single request; nothing bounded the ladder of them, so a slow-but-retryable upstream (a
-    // 502/503 that takes the full deadline to arrive) could hold the caller for every attempt plus
-    // the backoff between them. Threading this signal into both `withRetry` and each attempt caps
-    // the whole call: `withRetry` stops starting new attempts, and the composed per-attempt signal
-    // preempts one already in flight.
+    // The same signal bounds both in-flight requests and backoff between attempts.
     const budget = new AbortController();
-    const budgetTimer = setTimeout(
-      () =>
-        budget.abort(
-          new DOMException(
-            `Open States did not answer within ${this.totalRequestBudgetMs}ms across all attempts.`,
-            'AbortError',
+    const startTimer = () =>
+      setTimeout(
+        () =>
+          budget.abort(
+            new DOMException(
+              `Open States did not answer within ${budgetMs}ms across all attempts.`,
+              'AbortError',
+            ),
           ),
-        ),
-      this.totalRequestBudgetMs,
-    );
+        budgetMs,
+      );
 
+    // Ordinary requests have always started their network budget on a cache miss.
+    let budgetTimer = diagnostic ? startTimer() : undefined;
+    const signal = AbortSignal.any([ctx.signal, budget.signal]);
     let result: T;
     try {
+      const read = ctx.state.get<T>(cacheKey);
+      const cached = await (diagnostic ? diagnosticCache(read, signal) : read);
+      if (cached !== null) {
+        ctx.log.debug('Cache hit', { path: new URL(url).pathname });
+        return cached;
+      }
+      signal.throwIfAborted();
+      budgetTimer ??= startTimer();
       result = await withRetry(
         async () => {
           // Fail-fast daily-budget guard, inside the retry boundary so every real upstream attempt
@@ -373,8 +399,7 @@ export class OpenStatesApiService {
           // cache miss, so cache hits never consume the budget.
           this.checkRateBudget();
 
-          const response = await this.fetchAttempt(url, ctx, budget.signal);
-          const text = await response.text();
+          const text = await this.fetchAttempt(url, ctx, budget.signal);
           // HTML from a JSON API is a block / rate-limit page, not a recoverable transient — fail
           // fast so withRetry doesn't retry the block page four times.
           if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
@@ -384,15 +409,35 @@ export class OpenStatesApiService {
             );
           }
 
-          return JSON.parse(text) as T;
+          // The parser's SyntaxError excerpt could contain a reflected credential.
+          let parsed: T;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            throw serviceUnavailable('Open States returned malformed JSON.', { retryable: false });
+          }
+          // A short key like "id" matching a JSON field name must not invalidate a public record.
+          if (
+            (text.includes(this.apiKey) || text.includes('\\')) &&
+            containsCredential(parsed, this.apiKey)
+          ) {
+            throw serviceUnavailable('Open States returned a credential in the response.', {
+              retryable: false,
+            });
+          }
+          return parsed;
         },
         {
           operation: 'OpenStatesApiService.fetchJson',
+          ...(diagnostic && { maxRetries: 0 }),
           baseDelayMs: 1500,
           isTransient: isTransientWithinCall,
-          signal: AbortSignal.any([ctx.signal, budget.signal]),
+          signal,
         },
       );
+      if (!diagnostic) clearTimeout(budgetTimer);
+      const write = ctx.state.set(cacheKey, result, { ttl: cacheTtlForUrl(url) });
+      await (diagnostic ? diagnosticCache(write, signal) : write);
     } catch (err) {
       // Only a budget expiry needs classifying here; every other failure arrives already
       // classified by `fetchAttempt`. A budget expiry lands on one of two paths: mid-flight, the
@@ -404,32 +449,17 @@ export class OpenStatesApiService {
       clearTimeout(budgetTimer);
     }
 
-    // Only a successful 2xx JSON response reaches here — every error path threw above, so nothing
-    // but a good response is ever cached.
-    await ctx.state.set(cacheKey, result, { ttl: cacheTtlForUrl(url) });
     return result;
   }
 
-  /**
-   * One upstream attempt, bounded by a deadline this service owns rather than the helper's, and by
-   * the caller-wide budget armed in `fetchJson`.
-   *
-   * Both signals are composed with `ctx.signal` so any of the three can cancel the request, but
-   * each stays separately observable — `deadline.signal.aborted` and `budgetSignal.aborted`
-   * distinguish "this client ran out of patience" (and which clock ran out) from "the caller went
-   * away", which the composed signal alone cannot, and which the error the helper produces does not
-   * reliably encode (see `FETCH_BACKSTOP_MULTIPLIER`).
-   */
+  /** Keep the per-attempt deadline active until the body finishes. */
   private async fetchAttempt(
     url: string,
     ctx: Context,
     budgetSignal: AbortSignal,
-  ): Promise<Response> {
+  ): Promise<string> {
     const deadline = new AbortController();
-    // `AbortError`, not `TimeoutError`: from the helper's side this is a caller abort — it
-    // identity-matches only the reason its own timer raises — and naming it a timeout would have
-    // it log the ceiling it was handed, the inert backstop, for a request that never ran that
-    // long. The accurate figure rides the error raised below.
+    let detail: string | undefined;
     const timer = setTimeout(
       () =>
         deadline.abort(
@@ -441,14 +471,35 @@ export class OpenStatesApiService {
       this.requestTimeoutMs,
     );
     try {
-      return await fetchWithTimeout(url, this.requestTimeoutMs * FETCH_BACKSTOP_MULTIPLIER, ctx, {
-        headers: {
-          'X-API-KEY': this.apiKey,
-          Accept: 'application/json',
-        },
+      // fetchWithTimeout logs error bodies before the caller can remove reflected credentials.
+      const response = await fetch(url, {
+        redirect: 'manual',
+        headers: { 'X-API-KEY': this.apiKey, Accept: 'application/json' },
         signal: AbortSignal.any([deadline.signal, budgetSignal, ctx.signal]),
-        expectedStatuses: EXPECTED_UPSTREAM_STATUSES,
       });
+      if (response.ok) return await response.text();
+
+      // Keep status mapping and bounded capture. Never propagate raw response text or headers.
+      const mapped = await httpErrorFromResponse(response, { service: 'Open States' });
+      if (response.status >= 400 && response.status < 500) {
+        detail = upstreamDetail(mapped.data?.['body'], this.apiKey);
+      }
+      const retryAfter = response.headers.get('retry-after');
+      const { origin, search } = new URL(url);
+      throw new McpError(
+        mapped.code,
+        `Fetch failed for ${origin}/…${search ? '?…' : ''}. Status: ${response.status}`,
+        {
+          status: response.status,
+          statusCode: response.status,
+          errorSource: 'FetchHttpError',
+          ...(!reflectsCredential(response.statusText, this.apiKey) && {
+            statusText: response.statusText,
+          }),
+          ...(mapped.data?.['retryable'] === false && { retryable: false }),
+          ...(retryAfter && !reflectsCredential(retryAfter, this.apiKey) && { retryAfter }),
+        },
+      );
     } catch (err) {
       // Deadline first: when both have fired, the per-attempt ceiling is the tighter, more
       // specific fact about this request.
@@ -457,7 +508,11 @@ export class OpenStatesApiService {
         : budgetSignal.aborted
           ? 'budget'
           : undefined;
-      throw this.classifyUpstreamFailure(err, url, expiry);
+      ctx.signal.throwIfAborted();
+      if (expiry === undefined && !(err instanceof McpError)) {
+        throw serviceUnavailable('Open States request failed before the response completed.');
+      }
+      throw this.classifyUpstreamFailure(err, url, expiry, detail);
     } finally {
       clearTimeout(timer);
     }
@@ -474,9 +529,8 @@ export class OpenStatesApiService {
    *   over-broad query, a slow gateway — still holds on the next attempt, and the shared-key
    *   budget is spent for nothing. Both clocks carry the one `upstream_timeout` reason: the caller
    *   experiences them identically (the server gave up waiting) and acts on the same narrowing
-   *   hint, so they differ only in the message's stated ceiling. Keying on an owned signal first
-   *   rather than on the code keeps this correct however the helper classifies an abort.
-   * - **RateLimited.** The shared key's cap. Open States names it in the 429 `detail`, which
+   *   hint, so they differ only in the message's stated ceiling.
+   * - **RateLimited.** The active key's cap. Open States names it in the 429 `detail`, which
    *   becomes the message, and the wait until its window rolls becomes `retryAfter` (see
    *   `rateLimitRetryAfter`). It stays `retryable: true` — the same call succeeds after that wait
    *   — and `isTransientWithinCall` keeps `withRetry` from spending it inside this call.
@@ -492,6 +546,7 @@ export class OpenStatesApiService {
     err: unknown,
     url: string,
     expiry: TimeoutSource | undefined,
+    detail?: string,
   ): unknown {
     const mcpError = err instanceof McpError ? err : undefined;
 
@@ -524,24 +579,40 @@ export class OpenStatesApiService {
       );
     }
 
+    if (status === 401 && !this.rateLimiter) {
+      return new McpError(
+        JsonRpcErrorCode.Unauthorized,
+        'Open States rejected your openstatesApiKey.',
+        {
+          ...mcpError?.data,
+          reason: 'invalid_api_key',
+          retryable: false,
+        },
+      );
+    }
     if (mcpError?.code === JsonRpcErrorCode.RateLimited) {
       // The transport's raw `Retry-After` string is replaced by the parsed seconds, or dropped
       // when it does not parse, so `retryAfter` is only ever a number the caller can wait on.
-      const { retryAfter: retryAfterHeader, ...data } = mcpError.data ?? {};
-      const detail = upstreamDetail(data['body']);
-      const retryAfter = rateLimitRetryAfter(retryAfterHeader, detail);
-      // No recovery hint: the framework fills the calling definition's declared `rate_limited`
-      // recovery, so the hint stays one contract entry rather than a string written here.
+      const { retryAfter: header, ...data } = mcpError.data ?? {};
+      const retryAfter = rateLimitRetryAfter(header, detail);
+      const owner = this.rateLimiter ? "this server's API key" : 'your openstatesApiKey';
+      // The declared recovery only applies when the caller has a wait time.
       return rateLimited(
         detail === undefined
-          ? "Open States rate-limited this server's API key (HTTP 429)."
-          : `Open States rate-limited this server's API key: ${asSentence(detail)}`,
+          ? `Open States rate-limited ${owner} (HTTP 429).`
+          : `Open States rate-limited ${owner}: ${asSentence(detail)}`,
         {
           ...data,
           url: redactedUrl(url),
           reason: 'rate_limited',
           retryable: true,
-          ...(retryAfter === undefined ? {} : { retryAfter }),
+          ...(retryAfter === undefined
+            ? {
+                recovery: {
+                  hint: 'The reset time is unknown. Check the active key’s quota before retrying.',
+                },
+              }
+            : { retryAfter }),
         },
         { cause: mcpError },
       );
@@ -550,16 +621,13 @@ export class OpenStatesApiService {
     // The default message is the transport's ("Fetch failed for <url>. Status: 404"), which reads
     // like the endpoint is missing. Swap in what Open States actually said. Scoped to 4xx: a 5xx
     // body is a gateway page with nothing to name, and rewriting it would only hide the status.
-    if (mcpError && status !== undefined && status >= 400 && status < 500) {
-      const detail = upstreamDetail(mcpError.data?.['body']);
-      if (detail !== undefined) {
-        return new McpError(
-          mcpError.code,
-          `Open States rejected the request: ${asSentence(detail)}`,
-          { ...mcpError.data, url: redactedUrl(url) },
-          { cause: mcpError },
-        );
-      }
+    if (mcpError && detail !== undefined) {
+      return new McpError(
+        mcpError.code,
+        `Open States rejected the request: ${asSentence(detail)}`,
+        { ...mcpError.data, url: redactedUrl(url) },
+        { cause: mcpError },
+      );
     }
 
     return err;
@@ -573,7 +641,7 @@ export class OpenStatesApiService {
    */
   private checkRateBudget(): void {
     try {
-      this.rateLimiter.check(RATE_LIMIT_KEY);
+      this.rateLimiter?.check(RATE_LIMIT_KEY);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.RateLimited) {
         throw rateLimited(
@@ -669,12 +737,13 @@ export class OpenStatesApiService {
     rejection: string,
     include: string[] | undefined,
     ctx: Context,
+    diagnostic?: Diagnostic,
   ): Promise<T> {
     if (!segments.every(isRouteSegment)) return Promise.reject(validationError(rejection));
     const url = this.buildUrl(`/${collection}/${segments.map(encodeURIComponent).join('/')}`, {
       include,
     });
-    return this.fetchJson<T>(url, ctx);
+    return this.fetchJson<T>(url, ctx, diagnostic);
   }
 
   // --- People ---
@@ -1016,6 +1085,7 @@ export class OpenStatesApiService {
     jurisdictionId: string,
     include: string[] | undefined,
     ctx: Context,
+    diagnostic?: Diagnostic,
   ): Promise<Jurisdiction> {
     ctx.log.debug('Fetching jurisdiction', { jurisdictionId });
     return this.fetchDetail<Jurisdiction>(
@@ -1024,12 +1094,44 @@ export class OpenStatesApiService {
       `Jurisdiction ID ${JSON.stringify(jurisdictionId)} is not a jurisdiction route. Pass a jurisdiction's id or name exactly as a jurisdiction listing returns it, or its two-letter abbreviation.`,
       include,
       ctx,
+      diagnostic,
     );
   }
+}
 
-  /** Releases the budget limiter's sweep timer. The counterpart to the constructor. */
+/** Owns the configured client and its single shared budget. */
+export class OpenStatesApiService extends OpenStatesClient {
+  private readonly config: ServerConfig;
+
+  /**
+   * @param dailyRequestBudget - Fail-fast daily request budget for the shared API key. Defaults to
+   *   the configured `OPENSTATES_DAILY_REQUEST_BUDGET` value so a deployment's own setting applies
+   *   without the caller restating it; the explicit parameter stays for direct construction in
+   *   tests, where a small budget makes the guard cheap to exercise.
+   */
+  constructor(
+    appConfig: AppConfig,
+    _storage: StorageService,
+    serverConfig: ServerConfig,
+    dailyRequestBudget: number = serverConfig.dailyRequestBudget,
+  ) {
+    const limiter = new RateLimiter(appConfig, logger);
+    limiter.configure({
+      maxRequests: dailyRequestBudget,
+      windowMs: BUDGET_WINDOW_MS,
+      errorMessage: BUDGET_EXCEEDED_MESSAGE,
+    });
+    super(serverConfig, serverConfig.apiKey, limiter);
+    this.config = serverConfig;
+  }
+
+  forKey(key?: string): OpenStatesClient {
+    const callerKey = key?.trim();
+    return callerKey ? new OpenStatesClient(this.config, callerKey) : this;
+  }
+
   dispose(): void {
-    this.rateLimiter.dispose();
+    this.rateLimiter?.dispose();
   }
 }
 
@@ -1045,13 +1147,13 @@ export function initOpenStatesApiService(
   _service = new OpenStatesApiService(appConfig, storage, serverConfig);
 }
 
-export function getOpenStatesApiService(): OpenStatesApiService {
+export function getOpenStatesApiService(key?: string): OpenStatesClient {
   if (!_service) {
     throw new Error(
       'OpenStatesApiService not initialized — call initOpenStatesApiService() in setup()',
     );
   }
-  return _service;
+  return _service.forKey(key);
 }
 
 /**

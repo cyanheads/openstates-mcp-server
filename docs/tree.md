@@ -1,6 +1,6 @@
 # openstates-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 18:02:36
+Generated on: 2026-12-21 16:52:45
 
 ```text
 openstates-mcp-server/
@@ -168,6 +168,7 @@ openstates-mcp-server/
 │   │       │   ├── search-events.tool.ts
 │   │       │   └── search-people.tool.ts
 │   │       ├── bill-votes.ts
+│   │       ├── caller-key.ts
 │   │       ├── event-agenda.ts
 │   │       └── link-schema.ts
 │   ├── services/
@@ -195,6 +196,8 @@ openstates-mcp-server/
 │   │   ├── openstates-service.mock-contract.test.ts
 │   │   └── openstates-service.test.ts
 │   └── tools/
+│       ├── bill-session.test.ts
+│       ├── caller-key.test.ts
 │       ├── event-agenda.test.ts
 │       ├── get-bill.additional.test.ts
 │       ├── get-bill.tool.test.ts
@@ -236,6 +239,7 @@ openstates-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

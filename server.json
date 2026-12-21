@@ -23,13 +23,13 @@
       "environmentVariables": [
         {
           "name": "OPENSTATES_API_KEY",
-          "description": "Open States API key from open.pluralpolicy.com. Required to make any API requests.",
+          "description": "Open States API key from open.pluralpolicy.com. Required at startup.",
           "format": "string",
           "isRequired": true
         },
         {
           "name": "OPENSTATES_DAILY_REQUEST_BUDGET",
-          "description": "Maximum upstream Open States requests per rolling 24 hours. Rejects before the request is issued once spent. Defaults to the v3 free-tier daily cap.",
+          "description": "Maximum upstream requests using the configured Open States API key per rolling 24 hours. Rejects before the request is issued once spent. Defaults to the v3 free-tier daily cap.",
           "format": "number",
           "isRequired": false,
           "default": "250"
@@ -75,13 +75,13 @@
         },
         {
           "name": "OPENSTATES_API_KEY",
-          "description": "Open States API key from open.pluralpolicy.com. Required to make any API requests.",
+          "description": "Open States API key from open.pluralpolicy.com. Required at startup.",
           "format": "string",
           "isRequired": true
         },
         {
           "name": "OPENSTATES_DAILY_REQUEST_BUDGET",
-          "description": "Maximum upstream Open States requests per rolling 24 hours. Rejects before the request is issued once spent. Defaults to the v3 free-tier daily cap.",
+          "description": "Maximum upstream requests using the configured Open States API key per rolling 24 hours. Rejects before the request is issued once spent. Defaults to the v3 free-tier daily cap.",
           "format": "number",
           "isRequired": false,
           "default": "250"

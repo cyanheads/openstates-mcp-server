@@ -100,6 +100,8 @@ describe('jurisdictionResource', () => {
     });
     const params = jurisdictionResource.params!.parse({ jurisdiction_id: 'wa' });
     const result = await jurisdictionResource.handler(params, ctx);
+    const { getOpenStatesApiService } = await import('@/services/openstates/openstates-service.js');
+    expect(getOpenStatesApiService).toHaveBeenLastCalledWith();
     expect(result).toBeDefined();
     expect((result as typeof mockJurisdiction).id).toBe(
       'ocd-jurisdiction/country:us/state:wa/government',

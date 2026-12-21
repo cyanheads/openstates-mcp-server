@@ -635,6 +635,7 @@ describe('getBill — not_found recovery covers both lookup modes (issue #49)', 
     vi.mocked(getOpenStatesApiService).mockReturnValue({
       getBillById: vi.fn().mockRejectedValue(notFound()),
       getBillByPath: vi.fn().mockRejectedValue(notFound()),
+      getJurisdiction: vi.fn().mockResolvedValue({ legislative_sessions: [] }),
     } as never);
   });
 
