@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "openstates-mcp-server",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Search US state legislation, read bill text, query session archives with SQL, and find legislators, committees and hearings.",
   "author": {
     "name": "cyanheads",

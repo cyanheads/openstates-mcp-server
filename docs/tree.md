@@ -1,6 +1,6 @@
 # openstates-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:52:45
+Generated on: 2026-12-29 18:02:13
 
 ```text
 openstates-mcp-server/
@@ -29,6 +29,7 @@ openstates-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -137,7 +138,6 @@ openstates-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -157,25 +157,46 @@ openstates-mcp-server/
 │   │   │       └── jurisdiction.resource.ts
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── dataframe-describe.tool.ts
+│   │       │   ├── dataframe-drop.tool.ts
+│   │       │   ├── dataframe-query.tool.ts
+│   │       │   ├── get-bill-text.tool.ts
 │   │       │   ├── get-bill.tool.ts
 │   │       │   ├── get-committee.tool.ts
 │   │       │   ├── get-event.tool.ts
 │   │       │   ├── get-jurisdiction.tool.ts
 │   │       │   ├── get-legislators-by-location.tool.ts
 │   │       │   ├── list-jurisdictions.tool.ts
+│   │       │   ├── load-session.tool.ts
 │   │       │   ├── search-bills.tool.ts
 │   │       │   ├── search-committees.tool.ts
 │   │       │   ├── search-events.tool.ts
 │   │       │   └── search-people.tool.ts
+│   │       ├── bill-links.ts
+│   │       ├── bill-lookup.ts
+│   │       ├── bill-number.ts
 │   │       ├── bill-votes.ts
-│   │       ├── caller-key.ts
+│   │       ├── date-filter.ts
 │   │       ├── event-agenda.ts
-│   │       └── link-schema.ts
+│   │       ├── include.ts
+│   │       ├── link-schema.ts
+│   │       ├── scope-string.ts
+│   │       ├── session-downloads.ts
+│   │       └── session-tables.ts
 │   ├── services/
-│   │   └── openstates/
-│   │       ├── jurisdiction-inventory.ts
-│   │       ├── openstates-service.ts
-│   │       └── types.ts
+│   │   ├── openstates/
+│   │   │   ├── bill-text-worker.ts
+│   │   │   ├── bill-text.ts
+│   │   │   ├── committee-rosters.ts
+│   │   │   ├── complete-location.ts
+│   │   │   ├── jurisdiction-inventory.ts
+│   │   │   ├── openstates-service.ts
+│   │   │   ├── people-by-name.ts
+│   │   │   ├── request-deadline.ts
+│   │   │   └── types.ts
+│   │   ├── canvas-accessor.ts
+│   │   ├── session-archive.ts
+│   │   └── session-loads.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -193,12 +214,18 @@ openstates-mcp-server/
 │   ├── security/
 │   │   └── no-secret-leakage.test.ts
 │   ├── services/
+│   │   ├── bill-text.test.ts
 │   │   ├── openstates-service.mock-contract.test.ts
-│   │   └── openstates-service.test.ts
+│   │   ├── openstates-service.test.ts
+│   │   ├── people-paging.test.ts
+│   │   └── records.test.ts
 │   └── tools/
+│       ├── bill-contracts.test.ts
 │       ├── bill-session.test.ts
 │       ├── caller-key.test.ts
+│       ├── date-filters.test.ts
 │       ├── event-agenda.test.ts
+│       ├── get-bill-text.tool.test.ts
 │       ├── get-bill.additional.test.ts
 │       ├── get-bill.tool.test.ts
 │       ├── get-committee.tool.test.ts
@@ -216,7 +243,8 @@ openstates-mcp-server/
 │       ├── search-committees.tool.test.ts
 │       ├── search-events.tool.test.ts
 │       ├── search-people.additional.test.ts
-│       └── search-people.tool.test.ts
+│       ├── search-people.tool.test.ts
+│       └── session-analytics.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

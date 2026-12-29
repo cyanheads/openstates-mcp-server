@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/openstates-mcp-server",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "mcpName": "io.github.cyanheads/openstates-mcp-server",
   "description": "Search US state legislation, read bill text, query session archives with SQL, and find legislators, committees and hearings.",
   "type": "module",

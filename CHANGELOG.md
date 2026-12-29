@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-29 · ⚠️ Breaking · 🛡️ Security
+
+Read bill versions and query session archives with SQL. Remove openstatesApiKey from tool calls and rotate any key you previously supplied.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-21
 
 All ten tools accept a per-call Open States API key so callers can use their own quota when the shared budget runs out.
