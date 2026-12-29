@@ -390,6 +390,41 @@ it('keeps completed district pages on expiry of the shared deadline', async () =
   expect(result).toMatchObject({ truncated: true });
   expect(result.results).toHaveLength(11);
 });
+it.each([
+  ['a name search', () => ({ jurisdiction: 'wa', name: 'Member' }), 'searchPeople'],
+  ['a committee search', () => ({ jurisdiction: 'wa' }), 'searchCommittees'],
+] as const)(
+  'waits past 55 seconds for %s when the operator raises the request timeout',
+  async (_name, params, method) => {
+    shutdownOpenStatesApiService();
+    initOpenStatesApiService(
+      {} as Parameters<typeof initOpenStatesApiService>[0],
+      {} as Parameters<typeof initOpenStatesApiService>[1],
+      {
+        apiKey: 'local-test',
+        apiBaseUrl: 'https://example.test',
+        dailyRequestBudget: 250,
+        requestTimeoutMs: 80_000,
+        totalRequestBudgetMs: 90_000,
+      },
+    );
+    vi.useFakeTimers();
+    const asked = Promise.withResolvers<void>();
+    serve((_url, signal) => {
+      asked.resolve();
+      return new Promise<Response>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+        setTimeout(() => resolve(page([])), 57_000);
+      });
+    });
+    const answer = getOpenStatesApiService()
+      [method](params(), createMockContext())
+      .catch((error: unknown) => error);
+    await asked.promise;
+    await vi.advanceTimersByTimeAsync(57_000);
+    expect(await answer).toMatchObject({ results: [], pagination: { total_items: 0 } });
+  },
+);
 it('bounds cache waits across chained reads and preserves ordinary cache errors', async () => {
   vi.useFakeTimers();
   const ctx = createMockContext();

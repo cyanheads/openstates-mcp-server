@@ -26,7 +26,7 @@ import { scanCommitteeRosters } from './committee-rosters.js';
 import { completeLocation } from './complete-location.js';
 import { normalizeJurisdiction } from './jurisdiction-inventory.js';
 import { peopleByName } from './people-by-name.js';
-import { withRequestDeadline } from './request-deadline.js';
+import { callDeadlineMs, withRequestDeadline } from './request-deadline.js';
 import type {
   Bill,
   BillListResponse,
@@ -367,6 +367,7 @@ export class OpenStatesApiService {
   private readonly rateLimiter: RateLimiter;
   private readonly requestTimeoutMs: number;
   private readonly totalRequestBudgetMs: number;
+  private readonly callDeadlineMs: number;
 
   constructor(
     appConfig: AppConfig,
@@ -378,6 +379,7 @@ export class OpenStatesApiService {
     this.apiKey = config.apiKey;
     this.requestTimeoutMs = config.requestTimeoutMs;
     this.totalRequestBudgetMs = config.totalRequestBudgetMs;
+    this.callDeadlineMs = callDeadlineMs(config.requestTimeoutMs, config.totalRequestBudgetMs);
     this.rateLimiter = new RateLimiter(appConfig, logger);
     this.rateLimiter.configure({
       maxRequests: dailyRequestBudget,
@@ -816,7 +818,7 @@ export class OpenStatesApiService {
   searchPeople(params: PeopleSearchParams, ctx: Context): Promise<PersonListResponse> {
     if (!params.name && params.org_classification !== 'legislature')
       return this.fetchPeoplePage(params, ctx);
-    return withRequestDeadline(ctx, this.totalRequestBudgetMs, (bounded) => {
+    return withRequestDeadline(ctx, this.callDeadlineMs, (bounded) => {
       const fetchPage = (query: PeopleSearchParams) => this.fetchPeoplePage(query, bounded);
       const serve = (query: PeopleSearchParams) =>
         query.org_classification === 'legislature'
@@ -984,7 +986,7 @@ export class OpenStatesApiService {
   ): Promise<PersonListResponse> {
     const url = this.buildUrl('/people.geo', { lat, lng, include });
     ctx.log.debug('Fetching legislators by geo', { lat, lng });
-    return withRequestDeadline(ctx, this.totalRequestBudgetMs, async (bounded) => {
+    return withRequestDeadline(ctx, this.callDeadlineMs, async (bounded) => {
       const raw = await this.fetchJson<{ results: RawPerson[] }>(url, bounded);
       const initial = raw.results.map(normalizePerson);
       // people.geo counts the rows it returned and has no second page.
@@ -1009,7 +1011,7 @@ export class OpenStatesApiService {
 
   searchCommittees(params: CommitteeSearchParams, ctx: Context): Promise<CommitteeListResponse> {
     const startedAtMs = performance.now();
-    return withRequestDeadline(ctx, this.totalRequestBudgetMs, async (bounded) => {
+    return withRequestDeadline(ctx, this.callDeadlineMs, async (bounded) => {
       const result = params.member_id
         ? await this.scanCommittees(params, params.member_id, bounded)
         : await this.fetchCommitteePage(params, bounded);
