@@ -6,7 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownImage, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
@@ -55,20 +55,16 @@ function tierLabel(classification: string | undefined): string | undefined {
 export const getLegislatorsByLocation = tool('openstates_get_legislators_by_location', {
   title: 'Get Legislators by Location',
   description:
-    'Find every legislator representing a geographic coordinate — both tiers. Pass latitude and longitude to get the state senators and representatives for that location (and potentially governor/executive officials), plus the coordinate\'s two US Senators and its US Representative. jurisdiction.classification separates the tiers: "state" is a state legislature, "country" is the US Congress. current_role.org_classification does not — it is "upper"/"lower" for a US Senator exactly as for a state senator. Useful for constituent-to-representative matching, address-based policy research, and electoral boundary analysis. This server does not geocode addresses — the caller must provide decimal-degree coordinates. Use include=offices to get contact information alongside the legislator list.',
+    'Find state legislators and members of Congress for a latitude and longitude, including delegates where applicable. Federal representation varies. jurisdiction.classification separates state legislatures ("state") from Congress ("country"). current_role.org_classification can be "upper" or "lower" at either tier. This tool does not geocode addresses. Use include=offices for contact details. At the upstream ten-person limit, additional district lookups check completeness. If truncated, some representatives may be missing.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
     latitude: z.number().describe('Latitude in decimal degrees (e.g., 47.6062 for Seattle, WA).'),
     longitude: z
       .number()
       .describe('Longitude in decimal degrees (e.g., -122.3321 for Seattle, WA).'),
-    include: z
-      .array(PersonIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "offices" includes phone, fax, and address. "links" includes website and social links. "other_names" includes alternate/former names, "other_identifiers" cross-system IDs, and "sources" the provenance URLs behind the record.',
-      ),
+    include: includeList(PersonIncludeEnum).describe(
+      'Related data to inline. "offices" includes phone, fax, and address. "links" includes website and social links. "other_names" includes alternate/former names, "other_identifiers" cross-system IDs, and "sources" the provenance URLs behind the record.',
+    ),
   }),
   output: z.object({
     legislators: z
@@ -180,6 +176,10 @@ export const getLegislatorsByLocation = tool('openstates_get_legislators_by_loca
   }),
 
   enrichment: {
+    truncated: z
+      .boolean()
+      .optional()
+      .describe('True when the full geographic result could not be verified.'),
     count: z.number().describe('Number of legislators returned for this coordinate.'),
     stateCount: z
       .number()
@@ -187,23 +187,14 @@ export const getLegislatorsByLocation = tool('openstates_get_legislators_by_loca
     federalCount: z
       .number()
       .describe(
-        'Results serving the US Congress (jurisdiction.classification = "country") — the coordinate\'s two US Senators and its US Representative.',
+        'Number of returned members of Congress, including delegates and resident commissioners (jurisdiction.classification = "country").',
       ),
     notice: z
       .string()
       .optional()
-      .describe(
-        'Present when no legislators were found — explains why (e.g., location outside US boundaries or unsupported territory).',
-      ),
+      .describe('Guidance for an empty or potentially incomplete result.'),
   },
   errors: [
-    {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
     {
       reason: 'invalid_coordinate',
       code: JsonRpcErrorCode.ValidationError,
@@ -224,7 +215,7 @@ export const getLegislatorsByLocation = tool('openstates_get_legislators_by_loca
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -245,7 +236,7 @@ export const getLegislatorsByLocation = tool('openstates_get_legislators_by_loca
       );
     }
 
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc.getPeopleByGeo(
       input.latitude,
       input.longitude,
@@ -264,6 +255,12 @@ export const getLegislatorsByLocation = tool('openstates_get_legislators_by_loca
     });
 
     ctx.enrich({ count: result.results.length, stateCount, federalCount });
+    if (result.truncated) {
+      ctx.enrich({ truncated: true });
+      ctx.enrich.notice(
+        'The district lookup was incomplete. State legislators, at-large members or members of Congress may be missing.',
+      );
+    }
 
     if (result.results.length === 0) {
       ctx.enrich.notice(

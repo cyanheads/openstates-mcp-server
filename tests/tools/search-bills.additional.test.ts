@@ -649,7 +649,7 @@ describe('searchBills — zero-result recovery names every filter', () => {
     );
   });
 
-  it('keeps the generic hint for a recognized jurisdiction that simply matched nothing', async () => {
+  it('reports a jurisdiction-only miss without suggesting filters to remove', async () => {
     const { getEnrichment } = await import('@cyanheads/mcp-ts-core/testing');
     const ctx = createMockContext({ errors: searchBills.errors });
     await searchBills.handler(
@@ -659,7 +659,10 @@ describe('searchBills — zero-result recovery names every filter', () => {
       ctx,
     );
     const notice = getEnrichment(ctx).notice as string;
-    expect(notice).toContain('Try broadening');
+    expect(notice).toBe(
+      'No bills matched jurisdiction="ocd-jurisdiction/country:us/district:dc/government". Open States returned no bills for this jurisdiction.',
+    );
+    expect(notice).not.toContain('Try broadening');
     expect(notice).not.toContain('openstates_list_jurisdictions');
   });
 

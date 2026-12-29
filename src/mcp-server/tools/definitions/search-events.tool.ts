@@ -6,13 +6,16 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { dateFilter, wireDate } from '@/mcp-server/tools/date-filter.js';
 import {
-  eventAgendaSchema,
+  eventFields,
   formatAgendaRelatedEntity,
-  projectEventAgenda,
+  participantLinks,
+  projectEventFields,
 } from '@/mcp-server/tools/event-agenda.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
+import { scopeString } from '@/mcp-server/tools/scope-string.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
 const EventIncludeEnum = z.enum([
@@ -81,48 +84,36 @@ function attachmentText(record: z.infer<typeof MediaRecord>): string {
   return body ? `${body} (${meta.join(', ')})` : `(${meta.join(', ')})`;
 }
 
-/** Loose ISO 8601 — date-only or datetime, both accepted by the Open States API. */
-const isoDateRegex = /^\d{4}-\d{2}-\d{2}(T[\d:.Z+-]+)?$/;
-const isoDateMessage =
-  'Must be an ISO 8601 date or datetime (e.g., "2025-01-01" or "2025-01-01T00:00:00Z").';
-
 export const searchEvents = tool('openstates_search_events', {
   title: 'Search Events',
   description:
-    'Search hearings, floor sessions, and committee meetings. jurisdiction is required — the Open States events endpoint has no all-states search, so scope every call to a single state; use openstates_list_jurisdictions to pick one. Experimental — most states do not publish event data to Open States. Use after and before to scope to a date range. Set require_bills=true to filter to events with bills on the agenda, which is the most useful filter for tracking legislation through committee. Use include=agenda,participants for full meeting context. Empty results from an unfiltered search often indicate the state lacks event data rather than no events occurring.',
+    'Search hearings, floor sessions and committee meetings in one jurisdiction, oldest first with no sort option. Set after for upcoming hearings. For past hearings search removed=true as well as the default set. Use require_bills=true for bill agendas and include=agenda,participants for linked records. Coverage varies by jurisdiction.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
-    jurisdiction: z
-      .string()
-      .min(1)
+    jurisdiction: scopeString.describe(
+      'State name, abbreviation, or OCD-ID. Required — the Open States events endpoint has no all-states search, so every call must be scoped to a single jurisdiction.',
+    ),
+    after: dateFilter.describe(
+      'Events starting after this ISO 8601 cutoff. A date includes that UTC day, except all-day events recorded without a time. Use the previous date to include those. Unzoned times use UTC.',
+    ),
+    before: dateFilter.describe(
+      'Events starting before this ISO 8601 cutoff. A date excludes that day. Unzoned times use UTC.',
+    ),
+    removed: z
+      .boolean()
+      .default(false)
       .describe(
-        'State name, abbreviation, or OCD-ID. Required — the Open States events endpoint has no all-states search, so every call must be scoped to a single jurisdiction.',
+        'True searches only records removed from later imports, including past hearings and possible repostings with distinct IDs. False searches only records still listed.',
       ),
-    after: z
-      .string()
-      .regex(isoDateRegex, isoDateMessage)
-      .optional()
-      .describe(
-        'ISO 8601 datetime — events starting after this time. Use to find upcoming hearings.',
-      ),
-    before: z
-      .string()
-      .regex(isoDateRegex, isoDateMessage)
-      .optional()
-      .describe('ISO 8601 datetime — events starting before this time.'),
     require_bills: z
       .boolean()
       .default(false)
       .describe(
         'When true, only return events with at least one bill on the agenda. Most useful for tracking legislation through committee.',
       ),
-    include: z
-      .array(EventIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "agenda" includes the meeting agenda with bill references. "participants" includes the committee or chamber hosting the event. "links" and "media" add related URLs and recordings, "documents" the attached files, and "sources" the provenance URLs behind the record.',
-      ),
+    include: includeList(EventIncludeEnum).describe(
+      'Related data to inline. "agenda" includes the meeting agenda with bill references. "participants" includes the committee or chamber hosting the event. "links" and "media" add related URLs and recordings, "documents" the attached files, and "sources" the provenance URLs behind the record.',
+    ),
     page: z.coerce.number().int().min(1).default(1).describe('Page number (1-indexed).'),
     per_page: z.coerce
       .number()
@@ -178,24 +169,7 @@ export const searchEvents = tool('openstates_search_events', {
               .array(DocumentRecord)
               .optional()
               .describe('Attached documents when include=documents is requested.'),
-            participants: z
-              .array(
-                z
-                  .object({
-                    name: z.string().describe('Participant name.'),
-                    entity_type: z
-                      .string()
-                      .describe('Entity type (e.g., "organization", "person").'),
-                    role: z
-                      .string()
-                      .optional()
-                      .describe('Participant role. Absent when upstream omits it.'),
-                  })
-                  .describe('Participant record.'),
-              )
-              .optional()
-              .describe('Participants when include=participants is requested.'),
-            agenda: eventAgendaSchema,
+            ...eventFields,
           })
           .describe('Event record.'),
       )
@@ -217,7 +191,7 @@ export const searchEvents = tool('openstates_search_events', {
     coverageNote: z
       .string()
       .describe(
-        'Event data is experimental — most states do not publish event data to Open States. Empty results may indicate the state lacks data, not that no events occurred.',
+        'Event data is experimental and coverage varies by jurisdiction. Removed records may include past hearings.',
       ),
     notice: z
       .string()
@@ -229,6 +203,7 @@ export const searchEvents = tool('openstates_search_events', {
         after: z.string().optional().describe('after datetime filter as received.'),
         before: z.string().optional().describe('before datetime filter as received.'),
         require_bills: z.boolean().describe('require_bills flag as received.'),
+        removed: z.boolean().describe('Whether the search selected removed records.'),
         page: z.number().describe('Page number requested.'),
         per_page: z.number().describe('Results per page requested.'),
       })
@@ -245,13 +220,6 @@ export const searchEvents = tool('openstates_search_events', {
     coverageNote: { render: (v) => `**coverageNote:** ${v}` },
   },
   errors: [
-    {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
@@ -272,7 +240,7 @@ export const searchEvents = tool('openstates_search_events', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -281,14 +249,15 @@ export const searchEvents = tool('openstates_search_events', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc
       .searchEvents(
         {
           jurisdiction: input.jurisdiction,
-          after: input.after,
-          before: input.before,
+          after: wireDate('after', input.after),
+          before: wireDate('before', input.before),
           require_bills: input.require_bills,
+          removed: input.removed,
           include: input.include && input.include.length > 0 ? input.include : undefined,
           page: input.page,
           per_page: input.per_page,
@@ -315,12 +284,13 @@ export const searchEvents = tool('openstates_search_events', {
       page: result.pagination.page,
       maxPage: result.pagination.max_page,
       coverageNote:
-        'Event data is experimental — most states do not publish event data to Open States. Empty results may indicate the state lacks data, not that no events occurred.',
+        'Event data is experimental and coverage varies by jurisdiction. Removed records may include past hearings.',
       appliedFilters: {
         jurisdiction: input.jurisdiction,
         after: input.after,
         before: input.before,
         require_bills: input.require_bills,
+        removed: input.removed,
         page: input.page,
         per_page: input.per_page,
       },
@@ -339,21 +309,21 @@ export const searchEvents = tool('openstates_search_events', {
           ? ['with a wider after/before window']
           : []),
       ];
-      // A narrowing filter can empty the page of a state that does publish events, so the
-      // missing-data reading is offered only for an unfiltered search. A notice is authored
-      // Markdown, so the caller's filter values inside it are encoded.
+      const other = input.removed
+        ? 'Try removed=false for listed events.'
+        : 'Try removed=true for removed records, including past hearings.';
       ctx.enrich.notice(
-        filters.length > 0
-          ? `No events matched ${escapeMarkdownInline(filters.join(', '))}. The jurisdiction may still hold events outside these filters — repeat the search ${widen.join(' or ')} before concluding it lacks event data.`
-          : 'No events found. Event coverage is experimental — most states do not publish event data to Open States. If you expected results, the state may lack event data entirely.',
+        filters.length
+          ? `No events matched ${escapeMarkdownInline(filters.join(', '))}. Repeat the search ${widen.join(' or ')}. ${other}`
+          : `No events found. Event coverage is experimental. ${other}`,
       );
     }
 
     return {
-      results: result.results.map(({ agenda, ...event }) => ({
-        ...event,
-        ...(agenda ? { agenda: projectEventAgenda(agenda) } : {}),
-      })),
+      results: result.results.map((event) => {
+        const { agenda, participants, ...record } = event;
+        return { ...record, ...projectEventFields(event) };
+      }),
       pagination: result.pagination,
     };
   },
@@ -380,6 +350,8 @@ export const searchEvents = tool('openstates_search_events', {
       lines.push(`## ${e(event.name)}`);
       lines.push(`**ID:** ${e(event.id)}`);
       lines.push(`**Classification:** ${e(event.classification)} | **Status:** ${e(event.status)}`);
+      if (event.all_day !== undefined) lines.push(`**All day:** ${event.all_day}`);
+      if (event.deleted !== undefined) lines.push(`**Deleted:** ${event.deleted}`);
       lines.push(
         event.end_date
           ? `**Start:** ${e(event.start_date)} | **End:** ${e(event.end_date)}`
@@ -394,10 +366,11 @@ export const searchEvents = tool('openstates_search_events', {
       if (event.participants?.length) {
         lines.push(
           `**Participants:** ${event.participants
-            .map((p) =>
-              p.role
-                ? `${e(p.name)} (${e(p.role)}, ${e(p.entity_type)})`
-                : `${e(p.name)} (${e(p.entity_type)})`,
+            .map(
+              (p) =>
+                (p.role
+                  ? `${e(p.name)} (${e(p.role)}, ${e(p.entity_type)})`
+                  : `${e(p.name)} (${e(p.entity_type)})`) + participantLinks(p),
             )
             .join(', ')}`,
         );

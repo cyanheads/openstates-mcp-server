@@ -6,7 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
@@ -18,17 +18,13 @@ export const getCommittee = tool('openstates_get_committee', {
     'Fetch committee detail by OCD organization ID. Returns name, classification, and membership roster when include=memberships is requested. Experimental — not all states have committee data in Open States. Obtain the committee_id from openstates_search_committees.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
     committee_id: z
       .string()
       .min(1)
       .describe('OCD organization ID (from openstates_search_committees results).'),
-    include: z
-      .array(CommitteeIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "memberships" includes the full roster with member roles. "links" includes the committee homepage and reference links, and "sources" the provenance URLs behind the record.',
-      ),
+    include: includeList(CommitteeIncludeEnum).describe(
+      'Related data to inline. "memberships" includes the full roster with member roles. "links" includes the committee homepage and reference links, and "sources" the provenance URLs behind the record.',
+    ),
   }),
   output: z.object({
     id: z.string().describe('OCD organization ID.'),
@@ -37,11 +33,19 @@ export const getCommittee = tool('openstates_get_committee', {
     parent_id: z
       .string()
       .nullable()
-      .describe('OCD ID of parent committee, or null for top-level committees.'),
+      .describe(
+        'Parent organization ID, or null if unknown. A top-level committee can belong to a chamber or legislature. Only parent committees can be looked up with openstates_get_committee.',
+      ),
     memberships: z
       .array(
         z
           .object({
+            party: z
+              .string()
+              .optional()
+              .describe(
+                'Party on the linked profile, which may differ from the party during committee service.',
+              ),
             person_id: z
               .string()
               .describe(
@@ -73,13 +77,6 @@ export const getCommittee = tool('openstates_get_committee', {
   }),
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'Committee ID does not exist in Open States.',
@@ -99,7 +96,7 @@ export const getCommittee = tool('openstates_get_committee', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -108,7 +105,7 @@ export const getCommittee = tool('openstates_get_committee', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const committee = await svc
       .getCommittee(
         input.committee_id,
@@ -147,7 +144,8 @@ export const getCommittee = tool('openstates_get_committee', {
       for (const m of result.memberships) {
         const role = m.role ? ` (${e(m.role)})` : '';
         const id = m.person_id ? ` — ID: ${e(m.person_id)}` : '';
-        lines.push(`- ${e(m.person_name)}${role}${id}`);
+        const party = m.party === undefined ? '' : ` — Profile party: ${e(m.party) || '""'}`;
+        lines.push(`- ${e(m.person_name)}${role}${id}${party}`);
       }
     }
     if (result.links?.length) {

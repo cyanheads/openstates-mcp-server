@@ -188,6 +188,20 @@ describe('searchPeople — empty result for an id lookup', () => {
     } as never);
   });
 
+  it.each([
+    ['gu', 'no current officeholders'],
+    ['notastate', 'openstates_list_jurisdictions'],
+  ])(
+    'gives scope-specific guidance for %s without inventing a filter',
+    async (jurisdiction, advice) => {
+      const ctx = createMockContext({ errors: searchPeople.errors });
+      await searchPeople.handler(searchPeople.input.parse({ jurisdiction }), ctx);
+      const { notice } = getEnrichment(ctx);
+      expect(notice).toContain(advice);
+      expect(notice).not.toContain('broadening');
+    },
+  );
+
   it('names the ID and the two ways it matches nothing', async () => {
     const ctx = createMockContext({ errors: searchPeople.errors });
     const input = searchPeople.input.parse({ id: ['ocd-person/unknown'] });
@@ -295,8 +309,9 @@ describe('searchPeople — format edge cases', () => {
     expect(() => searchPeople.input.parse({ jurisdiction: 'wa', per_page: 0 })).toThrow();
   });
 
-  it('per_page maximum is 20', () => {
-    expect(() => searchPeople.input.parse({ jurisdiction: 'wa', per_page: 21 })).toThrow();
+  it('accepts the upstream people page size and larger requests for clamping', () => {
+    expect(searchPeople.input.parse({ jurisdiction: 'wa', per_page: 50 }).per_page).toBe(50);
+    expect(searchPeople.input.parse({ jurisdiction: 'wa', per_page: 51 }).per_page).toBe(51);
   });
 });
 

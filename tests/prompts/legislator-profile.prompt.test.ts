@@ -39,6 +39,8 @@ describe('legislatorProfile', () => {
     expect(text).toContain('openstates_search_people');
     expect(text).toContain('openstates_search_bills');
     expect(text).toContain('openstates_search_committees');
+    expect(text).toContain('member_id');
+    expect(text).toContain('joint committees');
   });
 
   it('requests include=offices,links for contact information', async () => {

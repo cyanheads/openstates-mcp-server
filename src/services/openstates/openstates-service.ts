@@ -22,13 +22,18 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
-import { normalizeCommitteeJurisdiction } from './jurisdiction-inventory.js';
+import { scanCommitteeRosters } from './committee-rosters.js';
+import { completeLocation } from './complete-location.js';
+import { normalizeJurisdiction } from './jurisdiction-inventory.js';
+import { peopleByName } from './people-by-name.js';
+import { withRequestDeadline } from './request-deadline.js';
 import type {
   Bill,
   BillListResponse,
   BillSearchParams,
   Committee,
   CommitteeListResponse,
+  CommitteeMembership,
   CommitteeSearchParams,
   Event,
   EventListResponse,
@@ -52,14 +57,11 @@ function normalizeParty(party: RawPerson['party']): string {
   return active?.name ?? party[0]?.name ?? '';
 }
 
-/** Normalize a raw membership record — API returns `person: {id, name}` not flat `person_id`. */
-function normalizeMembership(raw: Record<string, unknown>): {
-  person_id: string;
-  person_name: string;
-  role: string;
-} {
-  const person = raw['person'] as { id?: string; name?: string } | undefined;
+/** Flatten the linked profile while preserving the committee's recorded name. */
+function normalizeMembership(raw: Record<string, unknown>): CommitteeMembership {
+  const person = raw['person'] as CommitteeMembership['person'];
   return {
+    ...(typeof person?.party === 'string' ? { party: person.party } : {}),
     person_id: person?.id ?? (raw['person_id'] as string | undefined) ?? '',
     person_name: (raw['person_name'] as string | undefined) ?? person?.name ?? '',
     role: (raw['role'] as string | undefined) ?? '',
@@ -102,13 +104,9 @@ const MAX_JURISDICTION_MERGE_PAGES = 2;
 /** Rolling window the daily budget is measured over. */
 const BUDGET_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Rejection text for the daily-budget guard, interpolated with `{waitTime}` by the framework
- * `RateLimiter`. The default template reads as an upstream 429 ("Rate limit exceeded. Please try
- * again in 84213 seconds."), which obscures the choice to supply a separate key.
- */
+/** The limiter substitutes the time until the server's rolling window resets. */
 const BUDGET_EXCEEDED_MESSAGE =
-  "This server's own daily Open States request budget is spent — this is a self-imposed cap, not a rejection from Open States. It resets in {waitTime} seconds; retrying before then fails again. On tools, pass your own openstatesApiKey to use its quota. Server operators can raise the budget with the OPENSTATES_DAILY_REQUEST_BUDGET environment variable if your API key's tier allows more than the free tier's 250 requests/day.";
+  "This server's self-imposed daily Open States request budget is spent. It resets in {waitTime} seconds. Operators can adjust OPENSTATES_DAILY_REQUEST_BUDGET within their Open States quota.";
 
 /** One shared-key budget bucket — the hosted deployment rations a single upstream key across all callers. */
 const RATE_LIMIT_KEY = 'openstates:shared-key';
@@ -153,18 +151,25 @@ const DIAGNOSTIC_TIMEOUT_MS = 3_000;
 // Leave time to deliver the original error before the SDK's default 60 s deadline.
 const DIAGNOSTIC_CUTOFF_MS = 55_000;
 
-/** ContextState has no cancellation parameter. Stop waiting on the individual cache operation
- * when the diagnostic expires, so a late read can never dispatch another request. */
-async function diagnosticCache<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+/** ContextState has no cancellation parameter. Stop waiting when the call ends. */
+async function awaitCache<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  diagnostic?: Diagnostic,
+): Promise<T> {
   const cancelled = Promise.withResolvers<never>();
   const abort = () => cancelled.reject(signal.reason);
   signal.addEventListener('abort', abort, { once: true });
   try {
     signal.throwIfAborted();
-    return await Promise.race([operation, cancelled.promise]);
+    return await Promise.race([operation(), cancelled.promise]);
   } catch (cause) {
     signal.throwIfAborted();
-    if (cause instanceof McpError || (cause instanceof Error && cause.name === 'AbortError')) {
+    if (
+      !diagnostic ||
+      cause instanceof McpError ||
+      (cause instanceof Error && cause.name === 'AbortError')
+    ) {
       throw cause;
     }
     throw serviceUnavailable('Session inventory cache unavailable.', { retryable: false });
@@ -320,20 +325,69 @@ export async function cacheKeyForUrl(url: string): Promise<string> {
   return `${CACHE_KEY_PREFIX}${hex}`;
 }
 
-/** Immutable upstream client. Only the configured credential has a local limiter. */
-class OpenStatesClient {
+/** Native fetch failures may wrap a system error. Do not log arbitrary messages or request data. */
+const transportCodes = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'ConnectionRefused',
+  'ConnectionClosed',
+  'FailedToOpenSocket',
+  'DNSException',
+  'CERT_HAS_EXPIRED',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function networkFailureCode(error: unknown): string {
+  for (const failure of [error, error instanceof Error ? error.cause : undefined]) {
+    if (
+      failure instanceof Error &&
+      'code' in failure &&
+      typeof failure.code === 'string' &&
+      transportCodes.has(failure.code)
+    )
+      return failure.code;
+  }
+  return error instanceof TypeError ? 'TypeError' : 'Error';
+}
+
+/** One API client and request budget shared by all tools and resources. */
+export class OpenStatesApiService {
   private readonly baseUrl: string;
   private readonly apiKey: string;
-  protected readonly rateLimiter: RateLimiter | undefined;
+  private readonly rateLimiter: RateLimiter;
   private readonly requestTimeoutMs: number;
   private readonly totalRequestBudgetMs: number;
 
-  constructor(config: ServerConfig, apiKey: string, rateLimiter?: RateLimiter) {
+  constructor(
+    appConfig: AppConfig,
+    _storage: StorageService,
+    config: ServerConfig,
+    dailyRequestBudget: number = config.dailyRequestBudget,
+  ) {
     this.baseUrl = config.apiBaseUrl.replace(/\/$/, '');
-    this.apiKey = apiKey;
+    this.apiKey = config.apiKey;
     this.requestTimeoutMs = config.requestTimeoutMs;
     this.totalRequestBudgetMs = config.totalRequestBudgetMs;
-    this.rateLimiter = rateLimiter;
+    this.rateLimiter = new RateLimiter(appConfig, logger);
+    this.rateLimiter.configure({
+      maxRequests: dailyRequestBudget,
+      windowMs: BUDGET_WINDOW_MS,
+      errorMessage: BUDGET_EXCEEDED_MESSAGE,
+    });
+  }
+
+  dispose(): void {
+    this.rateLimiter.dispose();
   }
 
   // --- Internal HTTP plumbing ---
@@ -347,7 +401,10 @@ class OpenStatesClient {
           url.searchParams.append(key, String(item));
         }
       } else {
-        url.searchParams.set(key, String(value));
+        url.searchParams.set(
+          key,
+          key === 'jurisdiction' ? normalizeJurisdiction(String(value)) : String(value),
+        );
       }
     }
     return url.toString();
@@ -384,8 +441,7 @@ class OpenStatesClient {
     const signal = AbortSignal.any([ctx.signal, budget.signal]);
     let result: T;
     try {
-      const read = ctx.state.get<T>(cacheKey);
-      const cached = await (diagnostic ? diagnosticCache(read, signal) : read);
+      const cached = await awaitCache(() => ctx.state.get<T>(cacheKey), signal, diagnostic);
       if (cached !== null) {
         ctx.log.debug('Cache hit', { path: new URL(url).pathname });
         return cached;
@@ -436,8 +492,11 @@ class OpenStatesClient {
         },
       );
       if (!diagnostic) clearTimeout(budgetTimer);
-      const write = ctx.state.set(cacheKey, result, { ttl: cacheTtlForUrl(url) });
-      await (diagnostic ? diagnosticCache(write, signal) : write);
+      await awaitCache(
+        () => ctx.state.set(cacheKey, result, { ttl: cacheTtlForUrl(url) }),
+        signal,
+        diagnostic,
+      );
     } catch (err) {
       // Only a budget expiry needs classifying here; every other failure arrives already
       // classified by `fetchAttempt`. A budget expiry lands on one of two paths: mid-flight, the
@@ -510,7 +569,12 @@ class OpenStatesClient {
           : undefined;
       ctx.signal.throwIfAborted();
       if (expiry === undefined && !(err instanceof McpError)) {
-        throw serviceUnavailable('Open States request failed before the response completed.');
+        ctx.log.warning('Open States transport failure', { code: networkFailureCode(err) });
+        throw serviceUnavailable(
+          'Open States request failed before the response completed.',
+          {},
+          { cause: err },
+        );
       }
       throw this.classifyUpstreamFailure(err, url, expiry, detail);
     } finally {
@@ -579,23 +643,12 @@ class OpenStatesClient {
       );
     }
 
-    if (status === 401 && !this.rateLimiter) {
-      return new McpError(
-        JsonRpcErrorCode.Unauthorized,
-        'Open States rejected your openstatesApiKey.',
-        {
-          ...mcpError?.data,
-          reason: 'invalid_api_key',
-          retryable: false,
-        },
-      );
-    }
     if (mcpError?.code === JsonRpcErrorCode.RateLimited) {
       // The transport's raw `Retry-After` string is replaced by the parsed seconds, or dropped
       // when it does not parse, so `retryAfter` is only ever a number the caller can wait on.
       const { retryAfter: header, ...data } = mcpError.data ?? {};
       const retryAfter = rateLimitRetryAfter(header, detail);
-      const owner = this.rateLimiter ? "this server's API key" : 'your openstatesApiKey';
+      const owner = "this server's API key";
       // The declared recovery only applies when the caller has a wait time.
       return rateLimited(
         detail === undefined
@@ -641,7 +694,7 @@ class OpenStatesClient {
    */
   private checkRateBudget(): void {
     try {
-      this.rateLimiter?.check(RATE_LIMIT_KEY);
+      this.rateLimiter.check(RATE_LIMIT_KEY);
     } catch (err) {
       if (err instanceof McpError && err.code === JsonRpcErrorCode.RateLimited) {
         throw rateLimited(
@@ -666,6 +719,7 @@ class OpenStatesClient {
       jurisdiction: params.jurisdiction,
       q: params.q,
       session: params.session,
+      identifier: params.identifier,
       chamber: params.chamber,
       classification: params.classification,
       subject: params.subject,
@@ -697,7 +751,7 @@ class OpenStatesClient {
     include: string[] | undefined,
     ctx: Context,
   ): Promise<Bill> {
-    const segments = [jurisdiction, session, billId];
+    const segments = [normalizeJurisdiction(jurisdiction), session, billId];
     ctx.log.debug('Fetching bill by path', { jurisdiction, session, billId });
     return this.fetchDetail<Bill>(
       'bills',
@@ -714,10 +768,12 @@ class OpenStatesClient {
    * when a segment is not a route segment.
    */
   getBillById(openstatesId: string, include: string[] | undefined, ctx: Context): Promise<Bill> {
-    ctx.log.debug('Fetching bill by OCD ID', { openstatesId });
+    const segments = openstatesId.split('/');
+    if (segments.length === 3 && segments[0]) segments[0] = normalizeJurisdiction(segments[0]);
+    ctx.log.debug('Fetching bill by ID', { openstatesId });
     return this.fetchDetail<Bill>(
       'bills',
-      openstatesId.split('/'),
+      segments,
       `Bill ID ${JSON.stringify(openstatesId)} is not a bill route. Pass the id of a bill exactly as a bill search returns it.`,
       include,
       ctx,
@@ -755,12 +811,19 @@ class OpenStatesClient {
    * matches nobody there; in a unicameral one (Nebraska, the DC Council — Open States also models
    * Guam and the US Virgin Islands this way) there is no chamber and every member's role is
    * `legislature`. The legislature is therefore resolved here as the union of all three; every
-   * other classification passes through as a single upstream query.
+   * other classification passes through as a single upstream query unless matching names.
    */
   searchPeople(params: PeopleSearchParams, ctx: Context): Promise<PersonListResponse> {
-    return params.org_classification === 'legislature'
-      ? this.searchLegislature(params, ctx)
-      : this.fetchPeoplePage(params, ctx);
+    if (!params.name && params.org_classification !== 'legislature')
+      return this.fetchPeoplePage(params, ctx);
+    return withRequestDeadline(ctx, this.totalRequestBudgetMs, (bounded) => {
+      const fetchPage = (query: PeopleSearchParams) => this.fetchPeoplePage(query, bounded);
+      const serve = (query: PeopleSearchParams) =>
+        query.org_classification === 'legislature'
+          ? this.searchLegislature(query, bounded)
+          : fetchPage(query);
+      return params.name ? peopleByName(params, params.name, fetchPage, serve) : serve(params);
+    });
   }
 
   /** One upstream `/people` page, normalized. */
@@ -913,7 +976,7 @@ class OpenStatesClient {
     };
   }
 
-  async getPeopleByGeo(
+  getPeopleByGeo(
     lat: number,
     lng: number,
     include: string[] | undefined,
@@ -921,33 +984,116 @@ class OpenStatesClient {
   ): Promise<PersonListResponse> {
     const url = this.buildUrl('/people.geo', { lat, lng, include });
     ctx.log.debug('Fetching legislators by geo', { lat, lng });
-    const raw = await this.fetchJson<{ results: RawPerson[] }>(url, ctx);
-    // geo endpoint doesn't return pagination — synthesize one
-    const results = raw.results.map(normalizePerson);
-    return {
-      results,
-      pagination: { page: 1, per_page: results.length, max_page: 1, total_items: results.length },
-    };
+    return withRequestDeadline(ctx, this.totalRequestBudgetMs, async (bounded) => {
+      const raw = await this.fetchJson<{ results: RawPerson[] }>(url, bounded);
+      const initial = raw.results.map(normalizePerson);
+      // people.geo counts the rows it returned and has no second page.
+      const { results, truncated } =
+        initial.length === 10
+          ? await completeLocation(
+              initial,
+              ctx.signal,
+              () => this.fetchJson(this.buildUrl('/divisions.geo', { lat, lng }), bounded),
+              (query) => this.fetchPeoplePage({ ...query, include }, bounded),
+            )
+          : { results: initial, truncated: false };
+      return {
+        results,
+        ...(truncated && { truncated }),
+        pagination: { page: 1, per_page: results.length, max_page: 1, total_items: results.length },
+      };
+    });
   }
 
   // --- Committees ---
 
-  async searchCommittees(
+  searchCommittees(params: CommitteeSearchParams, ctx: Context): Promise<CommitteeListResponse> {
+    const startedAtMs = performance.now();
+    return withRequestDeadline(ctx, this.totalRequestBudgetMs, async (bounded) => {
+      const result = params.member_id
+        ? await this.scanCommittees(params, params.member_id, bounded)
+        : await this.fetchCommitteePage(params, bounded);
+      if (!params.jurisdiction || !result.results.some((c) => c.parent_id)) return result;
+      try {
+        const { organizations } = await this.getJurisdiction(
+          params.jurisdiction,
+          ['organizations'],
+          bounded,
+          { startedAtMs },
+        );
+        if (!Array.isArray(organizations) || !organizations.length)
+          return { ...result, chambersUnavailable: true };
+        const chambers = new Map<string, NonNullable<Committee['chamber']>>();
+        for (const org of organizations) {
+          const classification = org?.classification;
+          if (
+            org?.id &&
+            (classification === 'upper' ||
+              classification === 'lower' ||
+              classification === 'legislature')
+          )
+            chambers.set(org.id, classification);
+        }
+        if (!chambers.size) return { ...result, chambersUnavailable: true };
+        for (const committee of result.results) {
+          const chamber = committee.parent_id && chambers.get(committee.parent_id);
+          if (chamber) committee.chamber = chamber;
+        }
+        return result;
+      } catch (error) {
+        ctx.signal.throwIfAborted();
+        if (
+          !(error instanceof McpError) ||
+          !(
+            error.code === JsonRpcErrorCode.Timeout ||
+            error.code === JsonRpcErrorCode.ServiceUnavailable ||
+            error.code === JsonRpcErrorCode.RateLimited ||
+            error.code === JsonRpcErrorCode.NotFound ||
+            Number(error.data?.['status']) >= 500
+          )
+        )
+          throw error;
+        return { ...result, chambersUnavailable: true };
+      }
+    });
+  }
+
+  /** Pages that disagree leave the cache, so a repeat of the call reads the rosters afresh. */
+  private async scanCommittees(
     params: CommitteeSearchParams,
+    ids: string[],
     ctx: Context,
   ): Promise<CommitteeListResponse> {
-    const queryParams: Record<string, unknown> = {
-      jurisdiction: params.jurisdiction
-        ? normalizeCommitteeJurisdiction(params.jurisdiction)
-        : undefined,
+    const urls: string[] = [];
+    try {
+      return await scanCommitteeRosters(params, ids, (query) => {
+        urls.push(this.committeesUrl(query));
+        return this.fetchCommitteePage(query, ctx);
+      });
+    } catch (error) {
+      if (error instanceof McpError && error.data?.['reason'] === 'incomplete_rosters')
+        await Promise.all(urls.map(async (url) => ctx.state.delete(await cacheKeyForUrl(url))));
+      throw error;
+    }
+  }
+
+  private committeesUrl(params: CommitteeSearchParams): string {
+    return this.buildUrl('/committees', {
+      jurisdiction: params.jurisdiction,
       classification: params.classification,
       chamber: params.chamber,
       parent: params.parent,
       include: params.include,
       page: params.page ?? 1,
       per_page: params.per_page ?? 10,
-    };
-    const url = this.buildUrl('/committees', queryParams);
+    });
+  }
+
+  private async fetchCommitteePage(
+    params: CommitteeSearchParams,
+    ctx: Context,
+  ): Promise<CommitteeListResponse> {
+    const url = this.committeesUrl(params);
     ctx.log.debug('Searching committees', { jurisdiction: params.jurisdiction });
     const raw = await this.fetchJson<{
       results: Record<string, unknown>[];
@@ -992,6 +1138,7 @@ class OpenStatesClient {
       after: params.after,
       before: params.before,
       require_bills: params.require_bills ? 'true' : undefined,
+      deleted: params.removed ? 'true' : undefined,
       include: params.include,
       page: params.page ?? 1,
       per_page: params.per_page ?? 10,
@@ -1054,7 +1201,7 @@ class OpenStatesClient {
     const head = await this.fetchJurisdictionsPage(params, page, perPage, ctx);
 
     const { total_items: total, max_page: maxPage } = head.pagination;
-    if (page !== 1 || maxPage <= 1 || maxPage > MAX_JURISDICTION_MERGE_PAGES) {
+    if (page !== 1 || perPage !== 52 || maxPage <= 1 || maxPage > MAX_JURISDICTION_MERGE_PAGES) {
       return head;
     }
 
@@ -1090,48 +1237,12 @@ class OpenStatesClient {
     ctx.log.debug('Fetching jurisdiction', { jurisdictionId });
     return this.fetchDetail<Jurisdiction>(
       'jurisdictions',
-      [jurisdictionId],
+      [normalizeJurisdiction(jurisdictionId)],
       `Jurisdiction ID ${JSON.stringify(jurisdictionId)} is not a jurisdiction route. Pass a jurisdiction's id or name exactly as a jurisdiction listing returns it, or its two-letter abbreviation.`,
       include,
       ctx,
       diagnostic,
     );
-  }
-}
-
-/** Owns the configured client and its single shared budget. */
-export class OpenStatesApiService extends OpenStatesClient {
-  private readonly config: ServerConfig;
-
-  /**
-   * @param dailyRequestBudget - Fail-fast daily request budget for the shared API key. Defaults to
-   *   the configured `OPENSTATES_DAILY_REQUEST_BUDGET` value so a deployment's own setting applies
-   *   without the caller restating it; the explicit parameter stays for direct construction in
-   *   tests, where a small budget makes the guard cheap to exercise.
-   */
-  constructor(
-    appConfig: AppConfig,
-    _storage: StorageService,
-    serverConfig: ServerConfig,
-    dailyRequestBudget: number = serverConfig.dailyRequestBudget,
-  ) {
-    const limiter = new RateLimiter(appConfig, logger);
-    limiter.configure({
-      maxRequests: dailyRequestBudget,
-      windowMs: BUDGET_WINDOW_MS,
-      errorMessage: BUDGET_EXCEEDED_MESSAGE,
-    });
-    super(serverConfig, serverConfig.apiKey, limiter);
-    this.config = serverConfig;
-  }
-
-  forKey(key?: string): OpenStatesClient {
-    const callerKey = key?.trim();
-    return callerKey ? new OpenStatesClient(this.config, callerKey) : this;
-  }
-
-  dispose(): void {
-    this.rateLimiter?.dispose();
   }
 }
 
@@ -1147,13 +1258,13 @@ export function initOpenStatesApiService(
   _service = new OpenStatesApiService(appConfig, storage, serverConfig);
 }
 
-export function getOpenStatesApiService(key?: string): OpenStatesClient {
+export function getOpenStatesApiService(): OpenStatesApiService {
   if (!_service) {
     throw new Error(
       'OpenStatesApiService not initialized — call initOpenStatesApiService() in setup()',
     );
   }
-  return _service.forKey(key);
+  return _service;
 }
 
 /**

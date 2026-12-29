@@ -169,21 +169,22 @@ describe('bill path 404', () => {
     expect(fetchStub).toHaveBeenCalledTimes(2);
   });
 
-  it('uses only the active key for both attempts and charges the shared key on each miss', async () => {
+  it('cannot bypass the shared quota by supplying a credential', async () => {
     start(1);
     const shared = await runToolContract(getBill, path);
     expect(shared.structuredContent).toMatchObject({
       error: { message: 'Bill not found: WA/2025/HB1000' },
     });
     expect(fetchStub).toHaveBeenCalledTimes(1);
-    fetchStub.mockResolvedValueOnce(missing()).mockResolvedValueOnce(Response.json(inventory));
-    const own = await runToolContract(getBill, { ...path, openstatesApiKey: 'caller-example-123' });
+    const legacy = { ...path, openstatesApiKey: 'caller-example-123' };
+    const own = await runToolContract(getBill, legacy);
     expect(own.structuredContent).toMatchObject({
-      error: { message: expect.stringContaining('"2025-2026"') },
+      error: { data: { reason: 'invalid_arguments' } },
     });
+    expect(JSON.stringify(own)).not.toContain('caller-example-123');
     expect(
       fetchStub.mock.calls.map(([, init]) => new Headers(init.headers).get('X-API-KEY')),
-    ).toEqual(['server-key', 'caller-example-123', 'caller-example-123']);
+    ).toEqual(['server-key']);
   });
 
   it('charges the diagnostic against the same shared quota', async () => {
@@ -292,10 +293,10 @@ describe('bill path 404', () => {
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
 
-  it('offers recovery on a caller 429 with no known reset', async () => {
+  it('offers recovery on an upstream 429 with no known reset', async () => {
     start();
     fetchStub.mockResolvedValueOnce(new Response('blocked', { status: 429 }));
-    const result = await runToolContract(getBill, { ...path, openstatesApiKey: 'inert-key' });
+    const result = await runToolContract(getBill, path);
     const hint = 'The reset time is unknown. Check the active key’s quota before retrying.';
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'rate_limited', recovery: { hint } } },

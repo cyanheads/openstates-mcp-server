@@ -130,7 +130,7 @@ describe.each(['search', 'detail'] as const)('event agenda via %s', (mode) => {
           id: billId,
           identifier: hostileIdentifier,
           session: hostileSession,
-          title: 'Unprojected title',
+          title: 'Education *Act*',
         },
       },
       {
@@ -166,7 +166,12 @@ describe.each(['search', 'detail'] as const)('event agenda via %s', (mode) => {
           {
             name: 'Bill on education',
             entity_type: 'bill',
-            bill: { id: billId, identifier: hostileIdentifier, session: hostileSession },
+            bill: {
+              id: billId,
+              identifier: hostileIdentifier,
+              session: hostileSession,
+              title: 'Education *Act*',
+            },
           },
           {
             name: 'Finance',
@@ -186,6 +191,7 @@ describe.each(['search', 'detail'] as const)('event agenda via %s', (mode) => {
       voteId,
       hostileIdentifier,
       hostileSession,
+      'Education *Act*',
       'committee',
     ]) {
       expect(rendered).toContain(value);

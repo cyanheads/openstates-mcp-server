@@ -6,12 +6,13 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
 import {
-  eventAgendaSchema,
+  eventFields,
   formatAgendaRelatedEntity,
-  projectEventAgenda,
+  participantLinks,
+  projectEventFields,
 } from '@/mcp-server/tools/event-agenda.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
@@ -87,14 +88,10 @@ export const getEvent = tool('openstates_get_event', {
     'Fetch full event detail by OCD event ID. Returns agenda, participants, media links, and associated documents when requested via include. Experimental — event coverage is limited in Open States. Obtain the event_id from openstates_search_events.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
     event_id: z.string().min(1).describe('OCD event ID (from openstates_search_events results).'),
-    include: z
-      .array(EventIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "agenda" and "participants" are most useful; "links", "media", and "documents" add related URLs, recordings, and files, and "sources" the provenance URLs behind the record.',
-      ),
+    include: includeList(EventIncludeEnum).describe(
+      'Related data to inline. "agenda" and "participants" are most useful; "links", "media", and "documents" add related URLs, recordings, and files, and "sources" the provenance URLs behind the record.',
+    ),
   }),
   output: z.object({
     id: z.string().describe('OCD event ID.'),
@@ -133,31 +130,9 @@ export const getEvent = tool('openstates_get_event', {
       .array(sourceLinkSchema)
       .optional()
       .describe('Provenance sources when include=sources is requested.'),
-    participants: z
-      .array(
-        z
-          .object({
-            name: z.string().describe('Participant name.'),
-            entity_type: z.string().describe('Entity type.'),
-            role: z
-              .string()
-              .optional()
-              .describe('Participant role. Absent when upstream omits it.'),
-          })
-          .describe('Participant record.'),
-      )
-      .optional()
-      .describe('Participants when include=participants is requested.'),
-    agenda: eventAgendaSchema,
+    ...eventFields,
   }),
   errors: [
-    {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -178,7 +153,7 @@ export const getEvent = tool('openstates_get_event', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -187,7 +162,7 @@ export const getEvent = tool('openstates_get_event', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const event = await svc
       .getEvent(
         input.event_id,
@@ -222,16 +197,7 @@ export const getEvent = tool('openstates_get_event', {
       ...(event.media ? { media: event.media } : {}),
       ...(event.documents ? { documents: event.documents } : {}),
       ...(event.sources ? { sources: event.sources } : {}),
-      ...(event.participants
-        ? {
-            participants: event.participants.map((p) => ({
-              name: p.name,
-              entity_type: p.entity_type,
-              ...(p.role !== undefined ? { role: p.role } : {}),
-            })),
-          }
-        : {}),
-      ...(event.agenda ? { agenda: projectEventAgenda(event.agenda) } : {}),
+      ...projectEventFields(event),
     };
   },
 
@@ -241,6 +207,8 @@ export const getEvent = tool('openstates_get_event', {
       `# ${e(result.name)}`,
       `**ID:** ${e(result.id)}`,
       `**Classification:** ${e(result.classification)} | **Status:** ${e(result.status)}`,
+      ...(result.all_day !== undefined ? [`**All day:** ${result.all_day}`] : []),
+      ...(result.deleted !== undefined ? [`**Deleted:** ${result.deleted}`] : []),
       result.end_date
         ? `**Start:** ${e(result.start_date)} | **End:** ${e(result.end_date)}`
         : `**Start:** ${e(result.start_date)}`,
@@ -256,9 +224,9 @@ export const getEvent = tool('openstates_get_event', {
       lines.push('## Participants');
       for (const p of result.participants) {
         lines.push(
-          p.role
+          (p.role
             ? `- ${e(p.name)} (${e(p.role)}) — ${e(p.entity_type)}`
-            : `- ${e(p.name)} — ${e(p.entity_type)}`,
+            : `- ${e(p.name)} — ${e(p.entity_type)}`) + participantLinks(p),
         );
       }
     }

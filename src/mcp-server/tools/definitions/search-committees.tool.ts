@@ -6,8 +6,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { linkSchema, sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
+import { scopeString } from '@/mcp-server/tools/scope-string.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
 const CommitteeIncludeEnum = z.enum(['memberships', 'links', 'sources']);
@@ -18,12 +19,24 @@ export const searchCommittees = tool('openstates_search_committees', {
     'List committees for a jurisdiction. jurisdiction is required — a request spanning all 56 jurisdictions exceeds the upstream timeout, so scope every call to a single state; use openstates_list_jurisdictions to pick one. Experimental — Open States is actively working to restore committee support and not all states have data. Use chamber to scope to upper (senate) or lower (house) committees. Use classification=subcommittee to find subcommittees of a parent. Use include=memberships to get the full roster with member roles. The coverageNote field in the output will always note the experimental coverage limitations.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
-    jurisdiction: z
-      .string()
+    jurisdiction: scopeString.describe(
+      'State name, abbreviation, or OCD-ID. Required — an all-states request exceeds the upstream timeout, so every call must be scoped to a single jurisdiction.',
+    ),
+    member_id: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(
+            /^ocd-person\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i,
+            'Expected ocd-person/<uuid>',
+          )
+          .describe('OCD person ID.'),
+      )
       .min(1)
+      .optional()
       .describe(
-        'State name, abbreviation, or OCD-ID. Required — an all-states request exceeds the upstream timeout, so every call must be scoped to a single jurisdiction.',
+        'Match any listed person ID across all roster pages. Costs one request per 20 committees before caching, plus a chamber lookup if needed. Only matching members appear unless memberships is requested. Omit chamber to include joint committees.',
       ),
     classification: z
       .enum(['committee', 'subcommittee'])
@@ -39,12 +52,9 @@ export const searchCommittees = tool('openstates_search_committees', {
       .string()
       .optional()
       .describe('OCD organization ID of a parent committee to retrieve its subcommittees.'),
-    include: z
-      .array(CommitteeIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "memberships" includes the full roster with member roles. "links" includes the committee homepage and reference links, and "sources" the provenance URLs behind the record.',
-      ),
+    include: includeList(CommitteeIncludeEnum).describe(
+      'Related data to inline. "memberships" includes the full roster with member roles. "links" includes the committee homepage and reference links, and "sources" the provenance URLs behind the record.',
+    ),
     page: z.coerce.number().int().min(1).default(1).describe('Page number (1-indexed).'),
     per_page: z.coerce
       .number()
@@ -69,11 +79,25 @@ export const searchCommittees = tool('openstates_search_committees', {
             parent_id: z
               .string()
               .nullable()
-              .describe('OCD ID of parent committee, or null for top-level committees.'),
+              .describe(
+                'Parent organization ID, or null if unknown. A top-level committee can belong to a chamber or legislature. Only parent committees can be looked up with openstates_get_committee.',
+              ),
+            chamber: z
+              .enum(['upper', 'lower', 'legislature'])
+              .optional()
+              .describe(
+                'Direct parent chamber or legislature. Omitted for committee parents or unknown affiliations.',
+              ),
             memberships: z
               .array(
                 z
                   .object({
+                    party: z
+                      .string()
+                      .optional()
+                      .describe(
+                        'Party on the linked profile, which may differ from the party during committee service.',
+                      ),
                     person_id: z
                       .string()
                       .describe(
@@ -91,7 +115,9 @@ export const searchCommittees = tool('openstates_search_committees', {
                   .describe('Committee membership record.'),
               )
               .optional()
-              .describe('Membership roster when include=memberships is requested.'),
+              .describe(
+                'Full roster with include=memberships, otherwise only matching members when member_id is set.',
+              ),
             links: z
               .array(
                 linkSchema(
@@ -129,10 +155,15 @@ export const searchCommittees = tool('openstates_search_committees', {
       .describe(
         'Committee data is experimental — not all states have coverage in Open States. Empty results may indicate the state lacks data, not that no committees exist.',
       ),
+    notice: z.string().optional().describe('Unmatched member IDs or unavailable chamber metadata.'),
     appliedFilters: z
       .object({
         jurisdiction: z.string().optional().describe('Jurisdiction filter as received.'),
         classification: z.string().optional().describe('Classification filter as received.'),
+        member_id: z
+          .array(z.string().describe('OCD person ID.'))
+          .optional()
+          .describe('Requested member IDs.'),
         chamber: z.string().optional().describe('Chamber filter as received.'),
         parent: z.string().optional().describe('Parent committee filter as received.'),
         page: z.number().describe('Page number requested.'),
@@ -152,13 +183,6 @@ export const searchCommittees = tool('openstates_search_committees', {
   },
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
       when: 'Open States did not answer within the per-request timeout — the query is too broad.',
@@ -176,9 +200,18 @@ export const searchCommittees = tool('openstates_search_committees', {
         'Request a page within the max_page bound returned by a previous call; the error message names the valid range.',
     },
     {
+      reason: 'incomplete_rosters',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A member_id scan got roster pages that disagree or lack memberships, so a missing match would prove nothing.',
+      recovery:
+        'Repeat the same call, which reads the rosters again. If it fails again, omit member_id, page with include=memberships and match the person ID yourself.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -187,11 +220,12 @@ export const searchCommittees = tool('openstates_search_committees', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc
       .searchCommittees(
         {
           jurisdiction: input.jurisdiction,
+          member_id: input.member_id,
           classification: input.classification,
           chamber: input.chamber,
           parent: input.parent,
@@ -217,6 +251,16 @@ export const searchCommittees = tool('openstates_search_committees', {
     });
 
     ctx.enrich.total(result.pagination.total_items);
+    const notices: string[] = [];
+    if (result.unmatchedMembers?.length)
+      notices.push(
+        `No roster matching the applied filters listed ${result.unmatchedMembers.join(', ')}. Committee coverage may be incomplete.`,
+      );
+    if (result.chambersUnavailable)
+      notices.push(
+        'Chamber information is unavailable. Retry later or inspect the parent IDs with openstates_get_jurisdiction and include=organizations.',
+      );
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
     ctx.enrich({
       page: result.pagination.page,
       maxPage: result.pagination.max_page,
@@ -224,6 +268,7 @@ export const searchCommittees = tool('openstates_search_committees', {
         'Committee data is experimental — Open States is working to restore support and not all states have coverage. Empty results may indicate the state lacks data, not that no committees exist.',
       appliedFilters: {
         jurisdiction: input.jurisdiction,
+        member_id: input.member_id,
         classification: input.classification,
         chamber: input.chamber,
         parent: input.parent,
@@ -246,12 +291,14 @@ export const searchCommittees = tool('openstates_search_committees', {
       lines.push(`**ID:** ${e(committee.id)}`);
       lines.push(`**Classification:** ${e(committee.classification)}`);
       if (committee.parent_id) lines.push(`**Parent ID:** ${e(committee.parent_id)}`);
+      if (committee.chamber) lines.push(`**Chamber:** ${e(committee.chamber)}`);
       if (committee.memberships?.length) {
         lines.push('**Members:**');
         for (const m of committee.memberships) {
           const role = m.role ? ` (${e(m.role)})` : '';
           const id = m.person_id ? ` — ID: ${e(m.person_id)}` : '';
-          lines.push(`- ${e(m.person_name)}${role}${id}`);
+          const party = m.party === undefined ? '' : ` — Profile party: ${e(m.party) || '""'}`;
+          lines.push(`- ${e(m.person_name)}${role}${id}${party}`);
         }
       }
       if (committee.links?.length) {

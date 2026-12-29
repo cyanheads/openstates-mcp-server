@@ -6,7 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
+import { downloadLines, sessionDownloads } from '@/mcp-server/tools/session-downloads.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
 const JurisdictionIncludeEnum = z.enum(['organizations', 'legislative_sessions', 'latest_runs']);
@@ -14,22 +15,18 @@ const JurisdictionIncludeEnum = z.enum(['organizations', 'legislative_sessions',
 export const listJurisdictions = tool('openstates_list_jurisdictions', {
   title: 'List Jurisdictions',
   description:
-    'List all jurisdictions covered by Open States — all 50 states, DC, and 5 US territories (American Samoa, Guam, Northern Mariana Islands, Puerto Rico, and the US Virgin Islands): 56 in total, returned complete in a single default call. Returns coverage metadata: latest bill update time, latest people update time, and optionally all legislative sessions with their identifiers. Use this when you need to discover valid session identifiers for a state before calling openstates_search_bills with a session filter. The legislative_sessions include option returns all historical and current sessions — always check valid session identifiers here before using them in bill searches, since formats vary widely by state (e.g., "2025", "2025-2026", "2025rs", "2025s1").',
+    'List the Open States jurisdiction inventory. By default one call returns all 50 states, DC and five territories. Smaller page sizes paginate. Listing a jurisdiction does not guarantee records. American Samoa and the Northern Mariana Islands have no listed sessions. Their people update times, and those for Guam and the Virgin Islands, can be placeholders. For one state’s session identifiers use openstates_get_jurisdiction with include=legislative_sessions.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
     classification: z
       .enum(['state', 'municipality', 'country'])
       .default('state')
       .describe(
         'Filter by jurisdiction type. Use "state" (default) for all 50 states, DC, and the 5 US territories.',
       ),
-    include: z
-      .array(JurisdictionIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "legislative_sessions" returns all session identifiers and date ranges — required when you need to discover valid session values for bill searches. "organizations" lists the jurisdiction\'s legislative chambers and executive bodies, and "latest_runs" the recent scraper run history.',
-      ),
+    include: includeList(JurisdictionIncludeEnum).describe(
+      'Related data to inline across the listing. "legislative_sessions" adds session identifiers, date ranges and available bulk downloads, "organizations" lists legislative chambers and executive bodies, and "latest_runs" shows recent scraper history.',
+    ),
     page: z.coerce.number().int().min(1).default(1).describe('Page number (1-indexed).'),
     per_page: z.coerce
       .number()
@@ -62,6 +59,7 @@ export const listJurisdictions = tool('openstates_list_jurisdictions', {
               .array(
                 z
                   .object({
+                    downloads: sessionDownloads,
                     identifier: z
                       .string()
                       .describe('Session identifier — use as session= in bill searches.'),
@@ -149,13 +147,6 @@ export const listJurisdictions = tool('openstates_list_jurisdictions', {
   },
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
       when: 'Open States did not answer within the per-request timeout.',
@@ -175,7 +166,7 @@ export const listJurisdictions = tool('openstates_list_jurisdictions', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -184,7 +175,7 @@ export const listJurisdictions = tool('openstates_list_jurisdictions', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc
       .listJurisdictions(
         {
@@ -256,6 +247,7 @@ export const listJurisdictions = tool('openstates_list_jurisdictions', {
                   : '';
           const identifier = markdown().inlineCode(s.identifier).build();
           lines.push(`- ${identifier} — ${escapeMarkdownInline(s.name)}${cls}${range}`);
+          lines.push(...downloadLines(s.downloads));
         }
       }
       if (jur.organizations?.length) {

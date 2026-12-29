@@ -93,7 +93,7 @@ describe('searchBills', () => {
       const parsed = searchBills.input.safeParse({});
       expect(parsed.success).toBe(false);
       expect(parsed.error?.issues[0]?.message).toBe(
-        'Either jurisdiction or q is required. Provide a jurisdiction (state name or OCD-ID) or a full-text search term via q, or both.',
+        'Either jurisdiction or q is required. Provide a jurisdiction (state name or OCD-ID) or a full-text search term or bill number via q, or both.',
       );
     });
 
@@ -139,7 +139,8 @@ describe('searchBills', () => {
       };
       expect(required).not.toContain('jurisdiction');
       expect(required).not.toContain('q');
-      expect(searchBills.description).toContain('Either jurisdiction or q (full-text) is required');
+      expect(searchBills.description).toContain('Either jurisdiction or q is required');
+      expect(searchBills.description).toContain('text, number');
     });
   });
 

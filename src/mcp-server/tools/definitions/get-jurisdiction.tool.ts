@@ -6,7 +6,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
+import { scopeString } from '@/mcp-server/tools/scope-string.js';
+import { downloadLines, sessionDownloads } from '@/mcp-server/tools/session-downloads.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
 
 const JurisdictionIncludeEnum = z.enum(['organizations', 'legislative_sessions', 'latest_runs']);
@@ -18,19 +20,12 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
     'Fetch full metadata for a specific jurisdiction including all legislative sessions, their identifiers, and coverage dates. Use when you need to know the exact session identifier for a state before filtering bill searches — session formats vary widely (e.g., "2025", "2025rs", "2025s1"). Jurisdiction IDs follow OCD format: ocd-jurisdiction/country:us/state:{abbr}/government (e.g., ocd-jurisdiction/country:us/state:wa/government). State names (e.g., "Washington") and two-letter abbreviations (e.g., "wa") are also accepted.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    openstatesApiKey,
-    jurisdiction_id: z
-      .string()
-      .min(1)
-      .describe(
-        'OCD jurisdiction ID, state name (e.g., "Washington"), or two-letter abbreviation (e.g., "wa").',
-      ),
-    include: z
-      .array(JurisdictionIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "legislative_sessions" returns all historical and current sessions with identifiers and date ranges. "organizations" lists the jurisdiction\'s legislative chambers and executive bodies. "latest_runs" shows last scraper run metadata.',
-      ),
+    jurisdiction_id: scopeString.describe(
+      'OCD jurisdiction ID, state name (e.g., "Washington"), or two-letter abbreviation (e.g., "wa").',
+    ),
+    include: includeList(JurisdictionIncludeEnum).describe(
+      'Use "legislative_sessions" for session identifiers, dates and available bulk downloads, "organizations" for chambers, district labels and executive bodies, or "latest_runs" for scraper history.',
+    ),
   }),
   output: z.object({
     id: z.string().describe('OCD jurisdiction ID.'),
@@ -45,6 +40,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
       .array(
         z
           .object({
+            downloads: sessionDownloads,
             identifier: z
               .string()
               .describe('Session identifier — use as session= in bill searches.'),
@@ -74,6 +70,23 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
         z
           .object({
             id: z.string().optional().describe('OCD organization ID.'),
+            districts: z
+              .array(
+                z
+                  .object({
+                    label: z
+                      .string()
+                      .describe('Exact district label for openstates_search_people.'),
+                    role: z.string().describe('Office held in the district.'),
+                    division_id: z.string().describe('OCD division ID.'),
+                    maximum_memberships: z
+                      .number()
+                      .describe('Maximum members representing this district.'),
+                  })
+                  .describe('District in this chamber.'),
+              )
+              .optional()
+              .describe('Districts when supplied for this organization.'),
             name: z
               .string()
               .optional()
@@ -110,13 +123,6 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
   }),
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'Jurisdiction ID does not exist in Open States.',
@@ -136,7 +142,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -145,7 +151,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
   ],
 
   async handler(input, ctx) {
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc
       .getJurisdiction(
         input.jurisdiction_id,
@@ -203,6 +209,7 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
           start && end ? ` ${start}–${end}` : start ? ` from ${start}` : end ? ` until ${end}` : '';
         const identifier = markdown().inlineCode(s.identifier).build();
         lines.push(`- ${identifier} — ${escapeMarkdownInline(s.name)}${cls}${range}`);
+        lines.push(...downloadLines(s.downloads));
       }
     }
     if (result.organizations?.length) {
@@ -213,6 +220,11 @@ export const getJurisdiction = tool('openstates_get_jurisdiction', {
         const id = o.id ? ` — ${escapeMarkdownInline(o.id)}` : '';
         const name = o.name === undefined ? '(unnamed)' : escapeMarkdownInline(o.name);
         lines.push(`- ${name}${cls}${id}`);
+        for (const district of o.districts ?? []) {
+          lines.push(
+            `  - ${markdown().inlineCode(district.label).build()} — ${escapeMarkdownInline(district.role)} — ${escapeMarkdownInline(district.division_id)} — maximum members: ${district.maximum_memberships}`,
+          );
+        }
       }
     }
     if (result.latest_runs?.length) {

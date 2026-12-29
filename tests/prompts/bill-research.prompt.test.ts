@@ -40,10 +40,12 @@ describe('billResearch', () => {
     });
     const messages = await billResearch.generate(args);
     const text = (messages[0]!.content as { text: string }).text;
-    // The prompt references openstates_search_people for sponsor lookup;
-    // bill detail fetch is referenced via the include= parameters, not a tool name.
     expect(text).toContain('openstates_search_people');
     expect(text).toContain('openstates tools');
+    expect(text).toContain('openstates_get_bill_text');
+    expect(text).toContain('document_id');
+    expect(text).toContain('nextOffset');
+    expect(text).toContain('deleted');
   });
 
   it('requests include=sponsorships,actions,votes,abstracts,versions in the prompt', async () => {

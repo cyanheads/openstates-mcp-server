@@ -474,6 +474,7 @@ describe('searchEvents — enrichment trailer (#53)', () => {
   const filters = JSON.stringify({
     jurisdiction: hostile,
     require_bills: false,
+    removed: false,
     page: 1,
     per_page: 10,
   });
@@ -506,7 +507,7 @@ describe('searchEvents — enrichment trailer (#53)', () => {
     const note = inlineTokens(trailer).find((t) => t.content.includes('Event data is'));
     expect(note?.type).toBe('text');
     expect(readBack(trailer)).toEqual([
-      `1 total\npage: 1\nmaxPage: 1\ncoverageNote: Event data is experimental — most states do not publish event data to Open States. Empty results may indicate the state lacks data, not that no events occurred.\nappliedFilters: ${filters}`,
+      `1 total\npage: 1\nmaxPage: 1\ncoverageNote: Event data is experimental and coverage varies by jurisdiction. Removed records may include past hearings.\nappliedFilters: ${filters}`,
     ]);
   });
 });
@@ -798,12 +799,11 @@ describe('searchEvents — upstream media and document records (#59)', () => {
 /**
  * #60: the empty-result notice blamed missing state data even when a narrowing filter emptied the
  * page — `{ jurisdiction: "ca", require_bills: true }` returns 0 while the unfiltered search
- * returns 7. A filtered empty result names its filters and how to widen them; only an unfiltered
- * one keeps the "may lack event data" wording.
+ * returns 7. Keep filter advice alongside the alternate event set.
  */
 describe('searchEvents — empty-result notice (#60)', () => {
   const UNFILTERED =
-    'No events found. Event coverage is experimental — most states do not publish event data to Open States. If you expected results, the state may lack event data entirely.';
+    'No events found. Event coverage is experimental. Try removed=true for removed records, including past hearings.';
 
   const noticeFor = async (input: Record<string, unknown>) => {
     const { getOpenStatesApiService } = await import('@/services/openstates/openstates-service.js');
@@ -825,7 +825,7 @@ describe('searchEvents — empty-result notice (#60)', () => {
   it('names require_bills and suggests dropping it', async () => {
     const notice = readBack(await noticeFor({ require_bills: true })).join('\n');
     expect(notice).toBe(
-      'No events matched require_bills=true. The jurisdiction may still hold events outside these filters — repeat the search without require_bills before concluding it lacks event data.',
+      'No events matched require_bills=true. Repeat the search without require_bills. Try removed=true for removed records, including past hearings.',
     );
   });
 
@@ -834,7 +834,7 @@ describe('searchEvents — empty-result notice (#60)', () => {
       await noticeFor({ after: '2025-03-01', before: '2025-04-01T00:00:00Z' }),
     ).join('\n');
     expect(notice).toBe(
-      'No events matched after="2025-03-01", before="2025-04-01T00:00:00Z". The jurisdiction may still hold events outside these filters — repeat the search with a wider after/before window before concluding it lacks event data.',
+      'No events matched after="2025-03-01", before="2025-04-01T00:00:00Z". Repeat the search with a wider after/before window. Try removed=true for removed records, including past hearings.',
     );
   });
 
@@ -843,7 +843,7 @@ describe('searchEvents — empty-result notice (#60)', () => {
       '\n',
     );
     expect(notice).toBe(
-      'No events matched require_bills=true, after="2025-03-01". The jurisdiction may still hold events outside these filters — repeat the search without require_bills or with a wider after/before window before concluding it lacks event data.',
+      'No events matched require_bills=true, after="2025-03-01". Repeat the search without require_bills or with a wider after/before window. Try removed=true for removed records, including past hearings.',
     );
   });
 

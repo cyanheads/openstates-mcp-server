@@ -4,85 +4,19 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as esc, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
-import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
+import {
+  actionLinks,
+  currentRole,
+  profileParty,
+  profileText,
+  relatedEntities,
+} from '../bill-links.js';
+import { billLookup, lookupBill } from '../bill-lookup.js';
 import { billVotes, formatVote } from '../bill-votes.js';
-
-/**
- * The UUID half of an OCD bill ID, 8-4-4-4-12 hex. Fully anchored and fixed-width, and tested
- * only against a segment already checked to be 36 characters, so its cost is bounded regardless
- * of input size.
- */
-const BILL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/** One unreadable identifier makes absence unknowable. Open States uses "" for undated sessions. */
-const sessionInventory = z.object({
-  legislative_sessions: z
-    .array(
-      z.object({
-        identifier: z.string().refine((value) => value.length > 0 && value.trim() === value),
-        start_date: z.union([z.iso.date(), z.literal('')]),
-      }),
-    )
-    .min(1),
-});
-
-function sessionMismatch(
-  jurisdiction: string,
-  session: string,
-  response: unknown,
-): string | undefined {
-  const inventory = sessionInventory.safeParse(response);
-  if (!inventory.success) return;
-  const sessions = inventory.data.legislative_sessions;
-  if (sessions.some(({ identifier }) => identifier === session)) return;
-  const available = sessions
-    .sort((a, b) => b.start_date.localeCompare(a.start_date))
-    .map(({ identifier }) => JSON.stringify(identifier));
-  return `Session ${JSON.stringify(session)} is not listed for ${jurisdiction}. Available sessions: ${available.join(', ')}.`;
-}
-
-/**
- * The canonical form of a caller's `openstates_id`, or `undefined` when it cannot name a bill.
- *
- * The value resolves into a request path the way the service's URL builder resolves it — WHATWG
- * parsing strips tab/CR/LF, resolves dot segments, and splits off `?…` and `#…` — and the path is
- * percent-decoded once, as upstream decodes it before routing. Every form that reached a bill
- * before therefore still does. What remains must be one of the two bill-detail routes:
- * `ocd-bill/<uuid>` (case-insensitive, returned lowercase, since upstream's record lookup is
- * case-sensitive) or `<jurisdiction>/<session>/<bill_id>`, each with an optional trailing `/`.
- * Decoding can reintroduce `.`/`..` segments the URL parser never saw, so those are refused rather
- * than handed to the service to resolve.
- */
-function canonicalBillId(openstatesId: string) {
-  const pathname = URL.parse(`https://openstates.invalid/bills/${openstatesId}`)?.pathname;
-  if (pathname === undefined) return;
-  let path: string;
-  try {
-    path = decodeURIComponent(pathname);
-  } catch {
-    return; // A malformed percent escape names no route.
-  }
-  if (!path.startsWith('/bills/')) return;
-  const rest = path.slice('/bills/'.length);
-  const segments = (rest.endsWith('/') ? rest.slice(0, -1) : rest).split('/');
-  const [first = '', second = ''] = segments;
-  const isOcdPrefix = first.toLowerCase() === 'ocd-bill';
-  if (segments.length === 2 && isOcdPrefix && second.length === 36 && BILL_UUID.test(second)) {
-    return { id: `ocd-bill/${second.toLowerCase()}`, path: undefined };
-  }
-  if (
-    segments.length === 3 &&
-    !isOcdPrefix &&
-    segments.every((s) => s !== '' && s !== '.' && s !== '..')
-  ) {
-    return { id: segments.join('/'), path: { jurisdiction: first, session: second } };
-  }
-  return;
-}
 
 /**
  * One bill version or document line: the id in literal brackets, the note and date when present,
@@ -119,36 +53,10 @@ export const getBill = tool('openstates_get_bill', {
   description:
     'Fetch full detail for a specific state bill. Accepts either the three-part path (jurisdiction + session + bill_id) or a direct OCD bill ID (openstates_id from search results). Use include to request votes, actions, sponsorships, documents, and versions in one call rather than searching again. include=votes returns the full vote tally and per-legislator positions. include=actions returns the complete action history. Prefer openstates_id when available to avoid session identifier lookup.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    openstatesApiKey,
-    openstates_id: z
-      .string()
-      .optional()
-      .describe(
-        'OCD bill ID from openstates_search_bills results: "ocd-bill/" followed by a UUID (e.g., "ocd-bill/4f255ccf-42a6-46ad-bbc6-0b027ebb15f2"). Preferred over the three-part path when available.',
-      ),
-    jurisdiction: z
-      .string()
-      .optional()
-      .describe(
-        'State name, abbreviation, or OCD-ID. Required when using path-based lookup with session + bill_id.',
-      ),
-    session: z
-      .string()
-      .optional()
-      .describe('Session identifier. Required with jurisdiction + bill_id.'),
-    bill_id: z
-      .string()
-      .optional()
-      .describe(
-        'Bill identifier as used by the legislature (e.g., "HB 1000", "SB 42"). Required with jurisdiction + session.',
-      ),
-    include: z
-      .array(BillIncludeEnum)
-      .optional()
-      .describe(
-        'Related data to inline. "sponsorships", "actions", "votes" are most commonly needed. "versions" and "documents" provide links to bill text and fiscal notes.',
-      ),
+  input: billLookup.extend({
+    include: includeList(BillIncludeEnum).describe(
+      'Related data to inline. "sponsorships", "actions", "votes" are most commonly needed. "versions" and "documents" provide links to bill text and fiscal notes.',
+    ),
   }),
   output: z.object({
     id: z.string().describe('OCD bill ID.'),
@@ -169,10 +77,22 @@ export const getBill = tool('openstates_get_bill', {
       .describe('Originating chamber.'),
     classification: z.array(z.string()).describe('Bill classifications.'),
     subject: z.array(z.string()).describe('Subject tags.'),
-    first_action_date: z.string().nullable().describe('Date of first recorded action.'),
-    latest_action_date: z.string().nullable().describe('Date of most recent action.'),
-    latest_action_description: z.string().nullable().describe('Most recent action description.'),
-    latest_passage_date: z.string().nullable().describe('Date bill passed (when applicable).'),
+    first_action_date: z
+      .string()
+      .nullable()
+      .describe('Date of first recorded action. May be empty or null when unrecorded.'),
+    latest_action_date: z
+      .string()
+      .nullable()
+      .describe('Date of most recent action. May be empty or null when unrecorded.'),
+    latest_action_description: z
+      .string()
+      .nullable()
+      .describe('Most recent action description. May be empty or null when unrecorded.'),
+    latest_passage_date: z
+      .string()
+      .nullable()
+      .describe('Date bill passed (when applicable). May be empty or null when unrecorded.'),
     updated_at: z
       .string()
       .optional()
@@ -196,6 +116,8 @@ export const getBill = tool('openstates_get_bill', {
                     'OCD person ID. Pass it to openstates_search_people as id for the full legislator record, or back to openstates_search_bills as the sponsor filter for their other bills.',
                   ),
                 name: z.string().describe('Person name.'),
+                party: profileParty,
+                current_role: currentRole,
               })
               .optional()
               .describe('Linked person record when available.'),
@@ -213,7 +135,10 @@ export const getBill = tool('openstates_get_bill', {
               .string()
               .describe('Action date. Empty string when Open States recorded no date.'),
             classification: z.array(z.string()).describe('Action classifications.'),
-            order: z.number().describe('Sequence order.'),
+            related_entities: relatedEntities,
+            order: z
+              .number()
+              .describe('Source order. Direction varies by state. Use the date for chronology.'),
             organization: z
               .object({
                 name: z.string().describe('Organization name.'),
@@ -347,18 +272,12 @@ export const getBill = tool('openstates_get_bill', {
   }),
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'missing_lookup_params',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Neither openstates_id nor the complete jurisdiction+session+bill_id triple was provided.',
       recovery:
         'Provide either openstates_id (from openstates_search_bills results) or all three of: jurisdiction, session, and bill_id.',
+      thrownBy: 'service',
     },
     {
       reason: 'invalid_openstates_id',
@@ -366,6 +285,7 @@ export const getBill = tool('openstates_get_bill', {
       when: 'openstates_id is not an Open States bill ID — neither "ocd-bill/" followed by a UUID nor a jurisdiction/session/bill_id path.',
       recovery:
         'Copy the id field ("ocd-bill/" followed by a UUID) from an openstates_search_bills result and pass it unchanged, or look the bill up with jurisdiction, session, and bill_id instead.',
+      thrownBy: 'service',
     },
     {
       reason: 'not_found',
@@ -373,6 +293,7 @@ export const getBill = tool('openstates_get_bill', {
       when: 'Open States found no bill at this ID or path. For a path, the error lists available sessions if the supplied session is missing from the jurisdiction’s inventory.',
       recovery:
         'Find the bill with openstates_search_bills and pass its id as openstates_id. For a jurisdiction + session + bill_id lookup, also confirm the session identifier with openstates_get_jurisdiction (include=legislative_sessions).',
+      thrownBy: 'service',
     },
     {
       reason: 'upstream_timeout',
@@ -387,7 +308,7 @@ export const getBill = tool('openstates_get_bill', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -395,75 +316,8 @@ export const getBill = tool('openstates_get_bill', {
     },
   ],
 
-  async handler(input, ctx) {
-    // Blank means omitted, so a whitespace-only id falls through to the path triple.
-    const rawId = input.openstates_id?.trim();
-    const canonical = rawId ? canonicalBillId(rawId) : undefined;
-    if (rawId && !canonical) {
-      throw ctx.fail(
-        'invalid_openstates_id',
-        'The openstates_id value is not an Open States bill ID. Bill IDs are "ocd-bill/" followed by a UUID — copy one from an openstates_search_bills result.',
-      );
-    }
-
-    const lookup = canonical
-      ? ({ kind: 'id', ...canonical } as const)
-      : input.jurisdiction && input.session && input.bill_id
-        ? ({
-            kind: 'path',
-            path: { jurisdiction: input.jurisdiction, session: input.session },
-            billId: input.bill_id,
-          } as const)
-        : undefined;
-
-    if (!lookup) {
-      throw ctx.fail(
-        'missing_lookup_params',
-        'Provide openstates_id OR jurisdiction + session + bill_id.',
-      );
-    }
-
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
-    const include = input.include && input.include.length > 0 ? input.include : undefined;
-
-    const startedAtMs = performance.now();
-    const bill = await (lookup.kind === 'id'
-      ? svc.getBillById(lookup.id, include, ctx)
-      : svc.getBillByPath(
-          lookup.path.jurisdiction,
-          lookup.path.session,
-          lookup.billId,
-          include,
-          ctx,
-        )
-    ).catch(async (err: unknown) => {
-      if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
-      if (lookup.path && err.data?.['status'] === 404) {
-        const { jurisdiction, session } = lookup.path;
-        ctx.signal.throwIfAborted();
-        const inventory = await svc
-          .getJurisdiction(jurisdiction, ['legislative_sessions'], ctx, { startedAtMs })
-          .catch((failure: unknown) => {
-            // An unavailable inventory cannot change what the original bill request established.
-            if (
-              !(failure instanceof McpError) ||
-              failure.code === JsonRpcErrorCode.RequestCancelled
-            )
-              throw failure;
-          });
-        ctx.signal.throwIfAborted();
-        const mismatch = sessionMismatch(jurisdiction, session, inventory);
-        if (mismatch) throw ctx.fail('not_found', mismatch);
-      }
-      const id =
-        lookup.kind === 'id'
-          ? lookup.id
-          : `${lookup.path.jurisdiction}/${lookup.path.session}/${lookup.billId}`;
-      throw ctx.fail('not_found', `Bill not found: ${id}`);
-    });
-
-    ctx.log.info('Fetched bill', { id: bill.id, identifier: bill.identifier });
-    return bill;
+  handler(input, ctx) {
+    return lookupBill(input, input.include?.length ? input.include : undefined, ctx);
   },
 
   /**
@@ -507,7 +361,9 @@ export const getBill = tool('openstates_get_bill', {
       lines.push('## Sponsors');
       for (const s of result.sponsorships) {
         const marker = s.primary ? '**Primary**' : 'Cosponsor';
-        const person = s.person ? ` [person: ${esc(s.person.name)} (${esc(s.person.id)})]` : '';
+        const person = s.person
+          ? ` [person: ${esc(s.person.name)} (${esc(s.person.id)})${profileText(s.person)}]`
+          : '';
         lines.push(
           `- ${marker}: ${esc(s.name)} (${esc(s.classification)}, ${esc(s.entity_type)})${person}`,
         );
@@ -520,7 +376,7 @@ export const getBill = tool('openstates_get_bill', {
       for (const a of result.actions) {
         const cls = a.classification.length > 0 ? ` [${a.classification.map(esc).join(', ')}]` : '';
         lines.push(
-          `- #${a.order}${a.date ? ` ${esc(a.date)}` : ''}: ${esc(a.description)}${cls} — ${esc(a.organization.name)} (${esc(a.organization.classification)})`,
+          `- #${a.order}${a.date ? ` ${esc(a.date)}` : ''}: ${esc(a.description)}${cls} — ${esc(a.organization.name)} (${esc(a.organization.classification)})${actionLinks(a.related_entities)}`,
         );
       }
     }

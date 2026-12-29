@@ -3,7 +3,9 @@
  * @module mcp-server/tools/bill-votes
  */
 import { z } from '@cyanheads/mcp-ts-core';
-import { escapeMarkdownInline as esc } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline as esc, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { profileParty, profileText } from './bill-links.js';
+import { sourceLinkSchema } from './link-schema.js';
 
 /** A bill's vote events, present when the caller requests votes. */
 export const billVotes = z
@@ -32,6 +34,10 @@ export const billVotes = z
           .describe('Vote date. Empty string when Open States recorded no date.'),
         result: z.string().describe('Vote result: "pass" or "fail".'),
         identifier: z.string().describe('Vote identifier.'),
+        sources: z
+          .array(sourceLinkSchema)
+          .optional()
+          .describe('Sources for this vote, including legislative journals.'),
         counts: z
           .array(
             z
@@ -52,6 +58,7 @@ export const billVotes = z
                   .object({
                     id: z.string().describe('OCD person ID.'),
                     name: z.string().describe('Person name.'),
+                    party: profileParty,
                   })
                   .optional()
                   .describe('Linked person record when available.'),
@@ -84,11 +91,17 @@ export function formatVote(v: NonNullable<z.infer<typeof billVotes>>[number]): s
     `**Result:** ${esc(v.result)} | **ID:** ${esc(v.id)} | **Identifier:** ${esc(v.identifier)}`,
   );
   const counts = v.counts.map((c) => `${esc(c.option)}: ${c.value}`).join(', ');
-  lines.push(`**Tally:** ${counts}`);
+  if (counts) lines.push(`**Tally:** ${counts}`);
+  if (v.sources?.length)
+    lines.push(
+      `**Vote sources:** ${v.sources.map((s) => markdownLink(s.note || s.url, s.url)).join(', ')}`,
+    );
   if (v.votes.length > 0) {
     lines.push('**Individual votes:**');
     for (const pv of v.votes) {
-      const voterLink = pv.voter ? ` (ID: ${esc(pv.voter.id)}, name: ${esc(pv.voter.name)})` : '';
+      const voterLink = pv.voter
+        ? ` (ID: ${esc(pv.voter.id)}, name: ${esc(pv.voter.name)})${profileText({ party: pv.voter.party })}`
+        : '';
       lines.push(`- ${esc(pv.voter_name)}${voterLink}: ${esc(pv.option)}`);
     }
   }

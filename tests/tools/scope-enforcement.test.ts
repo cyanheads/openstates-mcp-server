@@ -190,7 +190,7 @@ describe('scope through tool dispatch', () => {
   const dispatch = (tool: Parameters<typeof runToolContract>[0], args: Record<string, unknown>) =>
     runToolContract(tool, args);
 
-  it.each(['WA', 'Washington', washington])(
+  it.each(['WA', 'Washington', washington, ' washington '])(
     'keeps the jurisdiction and include for %s',
     async (id) => {
       const include = ['legislative_sessions'];
@@ -201,12 +201,94 @@ describe('scope through tool dispatch', () => {
       });
       expect(canonical.content).toMatchObject([{ text: expect.stringContaining('Washington') }]);
       expect(fetchSpy.mock.calls[0]?.[0]).toBe(
-        `https://v3.openstates.org/jurisdictions/${encodeURIComponent(id)}?include=legislative_sessions`,
+        `https://v3.openstates.org/jurisdictions/${encodeURIComponent(id.trim().toLowerCase() === 'washington' ? 'wa' : id)}?include=legislative_sessions`,
       );
       expect(await dispatch(getJurisdiction, { jurisdiction: id, include })).toEqual(canonical);
       expect(fetchSpy.mock.calls[1]?.[0]).toBe(fetchSpy.mock.calls[0]?.[0]);
     },
   );
+
+  it.each([
+    ['actions, sponsorships'],
+    [' actions , ,sponsorships,'],
+    ['["actions","sponsorships"]'],
+    [['actions', 'sponsorships']],
+  ] as const)('keeps both includes through query repair for %j', async (include) => {
+    const result = await dispatch(searchBills, {
+      query: 'housing',
+      jurisdiction: ' teXAS ',
+      include,
+      sort: '',
+      chamber: '',
+      action_since: '',
+    });
+    expect(result.structuredContent).toMatchObject({
+      results: [],
+      appliedFilters: { q: 'housing', jurisdiction: ' teXAS ' },
+    });
+    const url = new URL(fetchSpy.mock.calls[0]![0]);
+    expect(url.searchParams.getAll('include')).toEqual(['actions', 'sponsorships']);
+    expect(url.searchParams.get('jurisdiction')).toBe('tx');
+  });
+
+  it.each(['actions', ' actions ', 'actions,', '["actions"]'])(
+    'accepts one include option sent as the string %j',
+    async (include) => {
+      const result = await dispatch(searchBills, { jurisdiction: 'wa', include });
+      expect(result.isError).toBeFalsy();
+      expect(new URL(fetchSpy.mock.calls[0]![0]).searchParams.getAll('include')).toEqual([
+        'actions',
+      ]);
+    },
+  );
+
+  it('accepts one person ID sent as a string and still refuses a joined list', async () => {
+    const id = 'ocd-person/9eddb3cd-868e-42ba-831a-b415fd7ed445';
+    const result = await dispatch(searchPeople, { id });
+    expect(result.structuredContent).toMatchObject({ appliedFilters: { id: [id] } });
+    expect(new URL(fetchSpy.mock.calls[0]![0]).searchParams.getAll('id')).toEqual([id]);
+    expect(await dispatch(searchPeople, { id: `${id},${id}` })).toMatchObject({ isError: true });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it('rejects invalid parts and never treats a malformed list as no filter', async () => {
+    for (const include of ['actions,unknown', ['actions,sponsorships'], '["actions",']) {
+      expect(await dispatch(searchBills, { jurisdiction: 'wa', include })).toMatchObject({
+        isError: true,
+      });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('omits an empty id list only when jurisdiction supplies scope', async () => {
+    expect(
+      await dispatch(searchPeople, { jurisdiction: 'wa', id: [], org_classification: '' }),
+    ).toMatchObject({ structuredContent: { results: [] } });
+    expect(fetchSpy.mock.calls[0]?.[0]).not.toContain('id=');
+    expect(JSON.stringify(await dispatch(searchPeople, { id: [], jurisdiction: '' }))).toContain(
+      'Either jurisdiction or id',
+    );
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
+  it('refuses whitespace-only scope before making a request', async () => {
+    for (const tool of [searchPeople, searchBills]) {
+      expect(await dispatch(tool, { jurisdiction: '   ' })).toMatchObject({ isError: true });
+    }
+    expect(await dispatch(searchPeople, { id: ['  '] })).toMatchObject({ isError: true });
+    expect(await dispatch(searchBills, { query: '\t' })).toMatchObject({ isError: true });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes missing coverage from an empty filtered search', async () => {
+    const only = await dispatch(searchBills, { jurisdiction: 'as' });
+    expect(JSON.stringify(only.structuredContent)).toContain(
+      'returned no bills for this jurisdiction',
+    );
+    expect(JSON.stringify(only.content)).not.toContain('removing filters');
+    const filtered = await dispatch(searchBills, { jurisdiction: 'as', q: 'health' });
+    expect(JSON.stringify(filtered.content)).toContain('removing filters');
+  });
 
   it('accepts a full-text search as the only scope', async () => {
     const canonical = await runToolContract(searchBills, { q: 'housing' });
@@ -235,7 +317,11 @@ describe('scope through tool dispatch', () => {
         isError: true,
         structuredContent: {
           error: {
-            message: expect.stringContaining(`${target}: Too small`),
+            message: expect.stringContaining(
+              target === 'q'
+                ? 'Either jurisdiction or q is required'
+                : 'jurisdiction_id: Too small',
+            ),
             data: { reason: 'invalid_arguments' },
           },
         },

@@ -32,8 +32,14 @@ export interface CompactOrganization {
 }
 
 export interface CompactPerson {
+  current_role?: {
+    title?: string;
+    org_classification?: string;
+    district?: string | number | null;
+  } | null;
   id: string;
   name: string;
+  party?: string;
 }
 
 /** A link or provenance source as Open States returns it. */
@@ -68,6 +74,7 @@ export interface BillAction {
   id: string;
   order: number;
   organization: CompactOrganization;
+  related_entities?: { name: string; entity_type: string }[];
 }
 
 export interface BillSponsorship {
@@ -103,6 +110,7 @@ export interface VoteEvent {
     classification?: string | null;
   } | null;
   result: string;
+  sources?: OpenStatesLink[];
   start_date: string;
   votes: PersonVote[];
 }
@@ -219,13 +227,16 @@ export interface Person {
 }
 
 export interface PersonListResponse {
+  nameNotice?: string;
   pagination: PaginationMeta;
   results: Person[];
+  truncated?: boolean;
 }
 
 // --- Committee types ---
 
 export interface CommitteeMembership {
+  party?: string;
   person?: CompactPerson;
   person_id: string;
   person_name: string;
@@ -233,6 +244,7 @@ export interface CommitteeMembership {
 }
 
 export interface Committee {
+  chamber?: 'upper' | 'lower' | 'legislature';
   classification: string;
   id: string;
   jurisdiction?: CompactJurisdiction;
@@ -244,8 +256,10 @@ export interface Committee {
 }
 
 export interface CommitteeListResponse {
+  chambersUnavailable?: boolean;
   pagination: PaginationMeta;
   results: Committee[];
+  unmatchedMembers?: string[];
 }
 
 // --- Event types ---
@@ -259,16 +273,22 @@ export interface EventLocation {
 export interface EventParticipant {
   entity_type: string;
   name: string;
-  organization?: unknown;
-  person?: unknown;
-  /** Optional upstream — Open States omits `role` for some participants, so requiring it here would reject valid events. */
+  note?: string | null;
+  organization?: AgendaRelatedEntity['organization'];
+  person?: AgendaRelatedEntity['person'];
   role?: string;
 }
 
 export interface AgendaRelatedEntity {
-  bill?: { id?: string | null; identifier?: string | null; session?: string | null } | null;
+  bill?: {
+    id?: string | null;
+    identifier?: string | null;
+    session?: string | null;
+    title?: string | null;
+  } | null;
   entity_type: string;
   name: string;
+  note?: string | null;
   organization?: { id?: string | null; classification?: string | null } | null;
   person?: { id?: string | null } | null;
   vote?: { id?: string | null } | null;
@@ -299,7 +319,9 @@ export interface EventMedia extends EventDocument {
 
 export interface Event {
   agenda?: AgendaItem[];
+  all_day?: boolean;
   classification: string;
+  deleted?: boolean;
   description: string;
   documents?: EventDocument[];
   end_date: string | undefined;
@@ -324,6 +346,7 @@ export interface EventListResponse {
 
 export interface LegislativeSession {
   classification: string;
+  downloads?: { data_type: string; url: string; updated_at: string }[];
   end_date: string;
   identifier: string;
   name: string;
@@ -344,6 +367,7 @@ export interface RunPlan {
  */
 export interface JurisdictionOrganization {
   classification?: string;
+  districts?: { label: string; role: string; division_id: string; maximum_memberships: number }[];
   id?: string;
   name?: string;
 }
@@ -372,6 +396,7 @@ export interface BillSearchParams {
   chamber?: string | undefined;
   classification?: string | undefined;
   created_since?: string | undefined;
+  identifier?: string[] | undefined;
   include?: string[] | undefined;
   jurisdiction?: string | undefined;
   page?: number | undefined;
@@ -406,6 +431,7 @@ export interface CommitteeSearchParams {
   classification?: string | undefined;
   include?: string[] | undefined;
   jurisdiction?: string | undefined;
+  member_id?: string[] | undefined;
   page?: number | undefined;
   parent?: string | undefined;
   per_page?: number | undefined;
@@ -418,6 +444,7 @@ export interface EventSearchParams {
   jurisdiction?: string | undefined;
   page?: number | undefined;
   per_page?: number | undefined;
+  removed?: boolean | undefined;
   require_bills?: boolean | undefined;
 }
 

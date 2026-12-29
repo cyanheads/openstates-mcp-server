@@ -6,80 +6,72 @@
  * `openstates-service.ts` so a caller that needs the lookup does not pull in the API client.
  */
 
-/**
- * Full jurisdiction display name (lowercased) → Open States abbreviation, covering the entire
- * `classification=state` inventory: 50 states, DC, and 5 US territories.
- *
- * The `/committees` endpoint returns HTTP 500 when a full jurisdiction *name* is combined with a
- * `chamber` filter, while the abbreviation and OCD-ID forms resolve correctly; normalizing a name
- * to its abbreviation before the request sidesteps the upstream fault. `/bills`, `/people`, and
- * `/events` do not exhibit it, so `normalizeCommitteeJurisdiction` is applied only in
- * `searchCommittees`. A static map keeps normalization deterministic and adds no request.
- */
-const JURISDICTION_NAME_TO_ABBR: Record<string, string> = {
-  alabama: 'al',
-  alaska: 'ak',
-  arizona: 'az',
-  arkansas: 'ar',
-  california: 'ca',
-  colorado: 'co',
-  connecticut: 'ct',
-  delaware: 'de',
-  florida: 'fl',
-  georgia: 'ga',
-  hawaii: 'hi',
-  idaho: 'id',
-  illinois: 'il',
-  indiana: 'in',
-  iowa: 'ia',
-  kansas: 'ks',
-  kentucky: 'ky',
-  louisiana: 'la',
-  maine: 'me',
-  maryland: 'md',
-  massachusetts: 'ma',
-  michigan: 'mi',
-  minnesota: 'mn',
-  mississippi: 'ms',
-  missouri: 'mo',
-  montana: 'mt',
-  nebraska: 'ne',
-  nevada: 'nv',
-  'new hampshire': 'nh',
-  'new jersey': 'nj',
-  'new mexico': 'nm',
-  'new york': 'ny',
-  'north carolina': 'nc',
-  'north dakota': 'nd',
-  ohio: 'oh',
-  oklahoma: 'ok',
-  oregon: 'or',
-  pennsylvania: 'pa',
-  'rhode island': 'ri',
-  'south carolina': 'sc',
-  'south dakota': 'sd',
-  tennessee: 'tn',
-  texas: 'tx',
-  utah: 'ut',
-  vermont: 'vt',
-  virginia: 'va',
-  washington: 'wa',
-  'west virginia': 'wv',
-  wisconsin: 'wi',
-  wyoming: 'wy',
-  'district of columbia': 'dc',
-  'american samoa': 'as',
-  guam: 'gu',
-  'northern mariana islands': 'mp',
-  'puerto rico': 'pr',
-  // Open States' canonical display name is "United States Virgin Islands"; the shorter form is
-  // carried too so either spelling a caller might copy resolves to the abbreviation.
-  'united states virgin islands': 'vi',
-  'virgin islands': 'vi',
-};
+/** Display names from the state inventory, also used for US Senate district searches. */
+const jurisdictions = new Map([
+  ['al', 'Alabama'],
+  ['ak', 'Alaska'],
+  ['az', 'Arizona'],
+  ['ar', 'Arkansas'],
+  ['ca', 'California'],
+  ['co', 'Colorado'],
+  ['ct', 'Connecticut'],
+  ['de', 'Delaware'],
+  ['fl', 'Florida'],
+  ['ga', 'Georgia'],
+  ['hi', 'Hawaii'],
+  ['id', 'Idaho'],
+  ['il', 'Illinois'],
+  ['in', 'Indiana'],
+  ['ia', 'Iowa'],
+  ['ks', 'Kansas'],
+  ['ky', 'Kentucky'],
+  ['la', 'Louisiana'],
+  ['me', 'Maine'],
+  ['md', 'Maryland'],
+  ['ma', 'Massachusetts'],
+  ['mi', 'Michigan'],
+  ['mn', 'Minnesota'],
+  ['ms', 'Mississippi'],
+  ['mo', 'Missouri'],
+  ['mt', 'Montana'],
+  ['ne', 'Nebraska'],
+  ['nv', 'Nevada'],
+  ['nh', 'New Hampshire'],
+  ['nj', 'New Jersey'],
+  ['nm', 'New Mexico'],
+  ['ny', 'New York'],
+  ['nc', 'North Carolina'],
+  ['nd', 'North Dakota'],
+  ['oh', 'Ohio'],
+  ['ok', 'Oklahoma'],
+  ['or', 'Oregon'],
+  ['pa', 'Pennsylvania'],
+  ['ri', 'Rhode Island'],
+  ['sc', 'South Carolina'],
+  ['sd', 'South Dakota'],
+  ['tn', 'Tennessee'],
+  ['tx', 'Texas'],
+  ['ut', 'Utah'],
+  ['vt', 'Vermont'],
+  ['va', 'Virginia'],
+  ['wa', 'Washington'],
+  ['wv', 'West Virginia'],
+  ['wi', 'Wisconsin'],
+  ['wy', 'Wyoming'],
+  ['dc', 'District of Columbia'],
+  ['as', 'American Samoa'],
+  ['gu', 'Guam'],
+  ['mp', 'Northern Mariana Islands'],
+  ['pr', 'Puerto Rico'],
+  ['vi', 'Virgin Islands'],
+]);
+const codes = new Map(Array.from(jurisdictions, ([code, name]) => [name.toLowerCase(), code]));
+codes.set('united states virgin islands', 'vi');
 
-/** The abbreviation half of the map — the same 56 jurisdictions, keyed the other way. */
-const JURISDICTION_ABBRS = new Set(Object.values(JURISDICTION_NAME_TO_ABBR));
+/** The state or territory name associated with a two-letter abbreviation. */
+export function jurisdictionName(abbr: string): string | undefined {
+  return jurisdictions.get(abbr.toLowerCase());
+}
 
 /**
  * OCD jurisdiction ID for a covered jurisdiction. The middle segment differs by kind —
@@ -89,13 +81,9 @@ const JURISDICTION_ABBRS = new Set(Object.values(JURISDICTION_NAME_TO_ABBR));
 const OCD_JURISDICTION_ID =
   /^ocd-jurisdiction\/country:us\/(?:state|district|territory):([a-z]{2})\/government$/;
 
-/**
- * Resolve a `jurisdiction` input to a `/committees`-safe form. A recognized full state or
- * territory name maps to its abbreviation; abbreviations and OCD-IDs (never name-map keys) and
- * any unrecognized value pass through unchanged.
- */
-export function normalizeCommitteeJurisdiction(value: string): string {
-  return JURISDICTION_NAME_TO_ABBR[value.trim().toLowerCase()] ?? value;
+/** Full names match case-sensitively upstream. Keep codes, OCD IDs and unknown values intact. */
+export function normalizeJurisdiction(value: string): string {
+  return codes.get(value.trim().toLowerCase()) ?? value;
 }
 
 /**
@@ -110,7 +98,7 @@ export function normalizeCommitteeJurisdiction(value: string): string {
  */
 export function isKnownJurisdiction(value: string): boolean {
   const normalized = value.trim().toLowerCase();
-  if (normalized in JURISDICTION_NAME_TO_ABBR || JURISDICTION_ABBRS.has(normalized)) return true;
+  if (codes.has(normalized) || jurisdictions.has(normalized)) return true;
   const abbr = OCD_JURISDICTION_ID.exec(normalized)?.[1];
-  return abbr !== undefined && JURISDICTION_ABBRS.has(abbr);
+  return abbr !== undefined && jurisdictions.has(abbr);
 }

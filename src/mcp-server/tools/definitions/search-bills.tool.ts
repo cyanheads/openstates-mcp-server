@@ -6,10 +6,20 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline as esc, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import { openstatesApiKey } from '@/mcp-server/tools/caller-key.js';
+import { dateFilter, wireDate } from '@/mcp-server/tools/date-filter.js';
+import { includeList } from '@/mcp-server/tools/include.js';
 import { sourceLinkSchema } from '@/mcp-server/tools/link-schema.js';
+import { scopeString } from '@/mcp-server/tools/scope-string.js';
 import { isKnownJurisdiction } from '@/services/openstates/jurisdiction-inventory.js';
 import { getOpenStatesApiService } from '@/services/openstates/openstates-service.js';
+import {
+  actionLinks,
+  currentRole,
+  profileParty,
+  profileText,
+  relatedEntities,
+} from '../bill-links.js';
+import { billQuery, normalizedIdentifier } from '../bill-number.js';
 import { billVotes, formatVote } from '../bill-votes.js';
 
 /**
@@ -51,11 +61,6 @@ const BillSortEnum = z.enum([
   'latest_action_desc',
 ]);
 
-/** Loose ISO 8601 — date-only or datetime, both accepted by the Open States API. */
-const isoDateRegex = /^\d{4}-\d{2}-\d{2}(T[\d:.Z+-]+)?$/;
-const isoDateMessage =
-  'Must be an ISO 8601 date or datetime (e.g., "2025-01-01" or "2025-01-01T00:00:00Z").';
-
 /**
  * The `appliedFilters` keys that narrow the result set, in the order the empty-result notice
  * enumerates them. `sort`, `page`, and `per_page` are echoed too but excluded here: neither
@@ -66,6 +71,7 @@ const isoDateMessage =
 const MATCHING_FILTER_KEYS = [
   'jurisdiction',
   'q',
+  'identifier',
   'session',
   'chamber',
   'classification',
@@ -81,24 +87,25 @@ export const searchBills = tool('openstates_search_bills', {
   title: 'Search Bills',
   inputAliases: { query: 'q' },
   description:
-    'Search state legislative bills across all covered US jurisdictions. Supports full-text search, jurisdiction/session filtering, subject tags, sponsor lookups, and sort order. Either jurisdiction or q (full-text) is required, and pairing them is the reliable form — a q-only search spans all 56 jurisdictions and exceeds the upstream timeout for a common term, though a distinctive one still returns quickly. include=sponsorships,actions returns sponsor and action history inline. sort=latest_action_desc surfaces bills currently moving. openstates_get_jurisdiction with include=legislative_sessions returns valid session identifiers for session filtering.',
+    'Search state legislative bills by text, number, session, subject or sponsor. Either jurisdiction or q is required. Pair them when possible — a q-only search spans every jurisdiction with bills and can time out for common terms. American Samoa and the Northern Mariana Islands currently have no listed sessions. Use identifier for several bill numbers. include=sponsorships,actions returns sponsor and action history inline. sort=latest_action_desc surfaces bills currently moving. openstates_get_jurisdiction with include=legislative_sessions returns valid session identifiers.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
-      openstatesApiKey,
-      jurisdiction: z
-        .string()
-        .min(1)
+      jurisdiction: scopeString
         .optional()
         .describe(
           'State name, two-letter abbreviation, or OCD-ID (e.g., "Washington", "wa", or "ocd-jurisdiction/country:us/state:wa/government"). Required unless q is provided.',
         ),
-      q: z
-        .string()
-        .min(1)
+      q: scopeString
         .optional()
         .describe(
-          'Full-text search across bill titles, abstracts, and text. Required unless jurisdiction is provided. Pair it with jurisdiction whenever a state is known — a q-only search over every jurisdiction times out upstream for a common term.',
+          'Search titles, abstracts and bill text with quoted phrases, OR and leading - to exclude a term. A bill number such as HB 149 matches that number across sessions unless scoped. Quote a number-like term ("CO2") to search as text. Required unless jurisdiction is provided. Pair with jurisdiction to avoid timeouts on common terms.',
+        ),
+      identifier: z
+        .array(scopeString)
+        .optional()
+        .describe(
+          'Match any of these bill identifiers across the selected sessions, in addition to other filters. Only the first 20 are submitted. Any omitted values appear in the notice.',
         ),
       session: z
         .string()
@@ -117,8 +124,15 @@ export const searchBills = tool('openstates_search_bills', {
       subject: z
         .array(z.string())
         .optional()
-        .describe('Filter to bills tagged with one or more subject categories.'),
-      sponsor: z.string().optional().describe('Filter by sponsor name or OCD person ID.'),
+        .describe(
+          'Every supplied subject tag must match exactly. Copy tags from a bill in this jurisdiction.',
+        ),
+      sponsor: z
+        .string()
+        .optional()
+        .describe(
+          'Exact, case-sensitive name as recorded by the legislature. Prefer an OCD person ID to match linked sponsorships across spelling variants.',
+        ),
       sponsor_classification: z
         .string()
         .optional()
@@ -126,41 +140,28 @@ export const searchBills = tool('openstates_search_bills', {
       sort: BillSortEnum.default('updated_desc').describe(
         'Sort order. Use "latest_action_desc" for bills currently moving through the legislature.',
       ),
-      action_since: z
-        .string()
-        .regex(isoDateRegex, isoDateMessage)
-        .optional()
-        .describe(
-          'ISO 8601 date — only return bills with an action after this date (e.g., "2025-01-01").',
-        ),
-      updated_since: z
-        .string()
-        .regex(isoDateRegex, isoDateMessage)
-        .optional()
-        .describe(
-          'ISO 8601 date — only return bills updated after this date (e.g., "2025-01-01").',
-        ),
-      created_since: z
-        .string()
-        .regex(isoDateRegex, isoDateMessage)
-        .optional()
-        .describe(
-          'ISO 8601 date — only return bills first entered in Open States after this date (e.g., "2025-01-01"). Use to find newly-introduced bills, as opposed to recently-updated or recently-acted-on.',
-        ),
-      include: z
-        .array(BillIncludeEnum)
-        .optional()
-        .describe(
-          'Related data to inline. "sponsorships" and "actions" cover most research needs without a separate openstates_get_bill call. "votes" adds full vote tallies and per-legislator positions.',
-        ),
+      action_since: dateFilter.describe(
+        'Latest action on or after this ISO 8601 date. A timestamp uses its written date.',
+      ),
+      updated_since: dateFilter.describe(
+        'Updated on or after this ISO 8601 date or timestamp. Unzoned times use UTC.',
+      ),
+      created_since: dateFilter.describe(
+        'First recorded on or after this ISO 8601 date or timestamp. Unzoned times use UTC.',
+      ),
+      include: includeList(BillIncludeEnum).describe(
+        'Related data to inline. "sponsorships" and "actions" cover most research needs without a separate openstates_get_bill call. "votes" adds full vote tallies and per-legislator positions.',
+      ),
       page: z.coerce.number().int().min(1).default(1).describe('Page number (1-indexed).'),
       per_page: z.coerce
         .number()
         .int()
         .min(1)
         .max(20)
-        .default(10)
-        .describe('Results per page. Maximum 20. Default 10.'),
+        .optional()
+        .describe(
+          'Results per page. Maximum 20. Defaults to 20 with bill identifiers and 10 otherwise.',
+        ),
     })
     /**
      * `jurisdiction` or `q`, the same either/or `openstates_search_people` carries for
@@ -175,7 +176,7 @@ export const searchBills = tool('openstates_search_bills', {
      */
     .refine((input) => input.jurisdiction !== undefined || input.q !== undefined, {
       message:
-        'Either jurisdiction or q is required. Provide a jurisdiction (state name or OCD-ID) or a full-text search term via q, or both.',
+        'Either jurisdiction or q is required. Provide a jurisdiction (state name or OCD-ID) or a full-text search term or bill number via q, or both.',
     }),
   output: z.object({
     results: z
@@ -204,16 +205,24 @@ export const searchBills = tool('openstates_search_bills', {
               .describe('Originating chamber.'),
             classification: z.array(z.string()).describe('Bill classifications.'),
             subject: z.array(z.string()).describe('Subject tags assigned by Open States scrapers.'),
-            first_action_date: z.string().nullable().describe('Date of first recorded action.'),
-            latest_action_date: z.string().nullable().describe('Date of most recent action.'),
+            first_action_date: z
+              .string()
+              .nullable()
+              .describe('Date of first recorded action. May be empty or null when unrecorded.'),
+            latest_action_date: z
+              .string()
+              .nullable()
+              .describe('Date of most recent action. May be empty or null when unrecorded.'),
             latest_action_description: z
               .string()
               .nullable()
-              .describe('Description of most recent action.'),
+              .describe('Description of most recent action. May be empty or null when unrecorded.'),
             latest_passage_date: z
               .string()
               .nullable()
-              .describe('Date bill passed (when applicable).'),
+              .describe(
+                'Date bill passed (when applicable). May be empty or null when unrecorded.',
+              ),
             updated_at: z
               .string()
               .optional()
@@ -240,6 +249,8 @@ export const searchBills = tool('openstates_search_bills', {
                             "OCD person ID — an exact handle where the sponsor name string is often only a family name. Pass it to openstates_search_people as id for the full legislator record, or back as the sponsor filter to find this legislator's other bills.",
                           ),
                         name: z.string().describe('Person name.'),
+                        party: profileParty,
+                        current_role: currentRole,
                       })
                       .optional()
                       .describe(
@@ -259,7 +270,12 @@ export const searchBills = tool('openstates_search_bills', {
                       .string()
                       .describe('Action date. Empty string when Open States recorded no date.'),
                     classification: z.array(z.string()).describe('Action classifications.'),
-                    order: z.number().describe('Action sequence order.'),
+                    related_entities: relatedEntities,
+                    order: z
+                      .number()
+                      .describe(
+                        'Source order. Direction varies by state. Use the date for chronology.',
+                      ),
                     organization: z
                       .object({
                         name: z.string().describe('Organization name.'),
@@ -412,12 +428,16 @@ export const searchBills = tool('openstates_search_bills', {
       .string()
       .optional()
       .describe(
-        'Recovery hint when results are empty — names every filter that narrowed the query and suggests how to broaden. Absent when results are returned.',
+        'Empty-result guidance and any omitted or unmatched bill identifiers. Missing numbers are reported only when the page covers all matches.',
       ),
     appliedFilters: z
       .object({
         jurisdiction: z.string().optional().describe('Jurisdiction filter as received.'),
-        q: z.string().optional().describe('Full-text query as received.'),
+        q: z.string().optional().describe('Search query as received.'),
+        identifier: z
+          .array(z.string())
+          .optional()
+          .describe('Bill identifiers submitted to Open States.'),
         session: z.string().optional().describe('Session filter as received.'),
         chamber: z.string().optional().describe('Chamber filter as received.'),
         classification: z.string().optional().describe('Classification filter as received.'),
@@ -446,13 +466,6 @@ export const searchBills = tool('openstates_search_bills', {
   },
   errors: [
     {
-      reason: 'invalid_api_key',
-      code: JsonRpcErrorCode.Unauthorized,
-      when: 'Open States rejected the supplied openstatesApiKey.',
-      recovery: 'Check your Open States key or omit openstatesApiKey to use the server key.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
       when: 'Open States did not answer within the per-request timeout — the query is too broad.',
@@ -472,7 +485,7 @@ export const searchBills = tool('openstates_search_bills', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'The active key hit a minute, hour or day cap, or the server spent its daily budget.',
+      when: 'Open States rate-limited the configured key or the server spent its daily budget.',
       recovery: 'Wait the number of seconds in retryAfter, then retry the same call unchanged.',
       retryable: true,
       // Raised by the service, which reads the cap from the 429 body or its own daily-budget guard.
@@ -482,13 +495,17 @@ export const searchBills = tool('openstates_search_bills', {
 
   async handler(input, ctx) {
     const subject = input.subject?.length ? input.subject : undefined;
+    const identifier = input.identifier?.length ? input.identifier.slice(0, 20) : undefined;
+    const perPage = input.per_page ?? (identifier ? 20 : 10);
+    const query = billQuery(input.q);
 
-    const svc = getOpenStatesApiService(input.openstatesApiKey);
+    const svc = getOpenStatesApiService();
     const result = await svc
       .searchBills(
         {
           jurisdiction: input.jurisdiction,
-          q: input.q,
+          q: query.wire,
+          identifier,
           session: input.session,
           chamber: input.chamber,
           classification: input.classification,
@@ -496,12 +513,12 @@ export const searchBills = tool('openstates_search_bills', {
           sponsor: input.sponsor,
           sponsor_classification: input.sponsor_classification,
           sort: input.sort,
-          action_since: input.action_since,
-          updated_since: input.updated_since,
-          created_since: input.created_since,
+          action_since: wireDate('action_since', input.action_since),
+          updated_since: wireDate('updated_since', input.updated_since),
+          created_since: wireDate('created_since', input.created_since),
           include: input.include && input.include.length > 0 ? input.include : undefined,
           page: input.page,
-          per_page: input.per_page,
+          per_page: perPage,
         },
         ctx,
       )
@@ -526,6 +543,7 @@ export const searchBills = tool('openstates_search_bills', {
     const appliedFilters = {
       jurisdiction: input.jurisdiction,
       q: input.q,
+      identifier,
       session: input.session,
       chamber: input.chamber,
       classification: input.classification,
@@ -537,7 +555,7 @@ export const searchBills = tool('openstates_search_bills', {
       created_since: input.created_since,
       sort: input.sort,
       page: input.page,
-      per_page: input.per_page,
+      per_page: perPage,
     };
 
     ctx.enrich.total(result.pagination.total_items);
@@ -547,6 +565,18 @@ export const searchBills = tool('openstates_search_bills', {
       appliedFilters,
     });
 
+    const notices: string[] = [];
+    if (identifier) {
+      const omitted = input.identifier?.slice(20);
+      if (omitted?.length)
+        notices.push(`Omitted after the first 20 identifiers: ${esc(JSON.stringify(omitted))}.`);
+      if (result.pagination.total_items === result.results.length) {
+        const returned = new Set(result.results.map((bill) => bill.identifier));
+        const missing = identifier.filter((id) => !returned.has(normalizedIdentifier(id)));
+        if (missing.length)
+          notices.push(`No match under these filters for ${esc(JSON.stringify(missing))}.`);
+      }
+    }
     if (result.results.length === 0) {
       const filters = MATCHING_FILTER_KEYS.flatMap((key) => {
         const value = appliedFilters[key];
@@ -558,14 +588,27 @@ export const searchBills = tool('openstates_search_bills', {
       const hint =
         input.jurisdiction && !isKnownJurisdiction(input.jurisdiction)
           ? 'Open States covers no jurisdiction by that name, two-letter abbreviation, or OCD-ID, and an unrecognized one returns zero bills rather than an error. Use openstates_list_jurisdictions to get a valid identifier.'
-          : `Try broadening the query or removing filters.${
-              input.session
-                ? ' If the session filter is the likely cause, use openstates_get_jurisdiction with include=legislative_sessions to list valid session identifiers for this jurisdiction.'
-                : ''
-            }`;
+          : input.jurisdiction && filters.length === 1
+            ? 'Open States returned no bills for this jurisdiction.'
+            : `Try broadening the query or removing filters.${
+                input.session
+                  ? ' If the session filter is the likely cause, use openstates_get_jurisdiction with include=legislative_sessions to list valid session identifiers for this jurisdiction.'
+                  : ''
+              }`;
       // A notice is authored Markdown, so the caller's filter values inside it are encoded.
-      ctx.enrich.notice(`No bills matched ${esc(filters.join(', '))}. ${hint}`);
+      notices.push(`No bills matched ${esc(filters.join(', '))}. ${hint}`);
+      if (query.number)
+        notices.push(
+          'Open States read q as a bill number. Quote it to search as text, for example "CO2".',
+        );
+      if (input.sponsor && !input.sponsor.startsWith('ocd-person/'))
+        notices.push(
+          'Sponsor names are exact and case-sensitive. Use openstates_search_people to find an OCD person ID.',
+        );
+      if (subject)
+        notices.push('Every subject must match. Copy exact tags from a broader bill search.');
     }
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     return { results: result.results, pagination: result.pagination };
   },
@@ -608,7 +651,9 @@ export const searchBills = tool('openstates_search_bills', {
         lines.push('**Sponsors:**');
         for (const s of bill.sponsorships) {
           const primary = s.primary ? '**Primary**' : 'Cosponsor';
-          const person = s.person ? ` [person: ${esc(s.person.name)} (${esc(s.person.id)})]` : '';
+          const person = s.person
+            ? ` [person: ${esc(s.person.name)} (${esc(s.person.id)})${profileText(s.person)}]`
+            : '';
           lines.push(
             `- ${primary}: ${esc(s.name)} (${esc(s.classification)}, entity: ${esc(s.entity_type)})${person}`,
           );
@@ -627,7 +672,7 @@ export const searchBills = tool('openstates_search_bills', {
           const cls =
             a.classification.length > 0 ? ` [${a.classification.map(esc).join(', ')}]` : '';
           lines.push(
-            `- #${a.order}${a.date ? ` ${esc(a.date)}` : ''}: ${esc(a.description)}${cls} — ${esc(a.organization.name)} (${esc(a.organization.classification)})`,
+            `- #${a.order}${a.date ? ` ${esc(a.date)}` : ''}: ${esc(a.description)}${cls} — ${esc(a.organization.name)} (${esc(a.organization.classification)})${actionLinks(a.related_entities)}`,
           );
         }
       }
