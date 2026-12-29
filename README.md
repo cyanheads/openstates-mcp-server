@@ -186,7 +186,7 @@ The reader prefers HTML. Deletions that the page marks itself appear as `~~text~
 
 ### Session SQL
 
-Call `openstates_load_session` with a jurisdiction and an exact session, for example `{"jurisdiction":"co","session":"2025A"}`. While `status` is `loading`, repeat the same call. Once it is `ready`, the result includes the archive timestamp, `canvas_id`, tables, columns and row counts. Loading the same snapshot again returns the same canvas while it lasts. Check missing files before drawing conclusions.
+Call `openstates_load_session` with a jurisdiction and an exact session, for example `{"jurisdiction":"co","session":"2025A"}`. While `status` is `loading`, repeat the same call. Once it is `ready`, the result includes the archive timestamp, `canvas_id`, tables, columns and row counts. Loading the same snapshot again returns the same canvas while it lasts, unless the current roster was missing, in which case it imports again. Check missing files before drawing conclusions.
 
 Use `openstates_dataframe_describe` with the returned ID to inspect the schema. Pass that ID and a read-only `sql` statement to `openstates_dataframe_query`. CSV fields are text and blank cells are NULL. This query keeps sponsors who are absent from the current roster.
 
@@ -366,7 +366,7 @@ Set the following environment variables on the server.
 | `OPENSTATES_API_BASE_URL` | Open States API base URL. | `https://v3.openstates.org` |
 | `OPENSTATES_DAILY_REQUEST_BUDGET` | Maximum upstream attempts with the server key per rolling 24 hours. Once spent, uncached requests with that key are rejected before the request is issued as `rate_limited` with `retryAfter`, so an over-budget call costs nothing upstream. The default matches the v3 free-tier daily cap — raise it if your key's tier allows more. | `250` |
 | `OPENSTATES_REQUEST_TIMEOUT_MS` | Per-attempt upstream deadline in milliseconds (minimum `1000`). Expiry is non-retryable, so a request that cannot complete costs one wait rather than four. Open States answers a scoped query anywhere from under a second to ~57s and its own gateway gives up near 60s — lower this to fail sooner, raise it to wait out a slow query. | `45000` |
-| `OPENSTATES_TOTAL_REQUEST_BUDGET_MS` | Wall-clock ceiling in milliseconds for one call across every retry attempt and the backoff between them. Must be at least `OPENSTATES_REQUEST_TIMEOUT_MS`; startup rejects a lower value. | `90000` |
+| `OPENSTATES_TOTAL_REQUEST_BUDGET_MS` | Wall-clock ceiling in milliseconds for one call across every retry attempt and the backoff between them. Must be at least `OPENSTATES_REQUEST_TIMEOUT_MS`; startup rejects a lower value. People searches by name or for `legislature`, location lookups and committee searches can make several requests and stop after 55 seconds in total, or at this ceiling once `OPENSTATES_REQUEST_TIMEOUT_MS` is above `55000`. | `90000` |
 | `CANVAS_PROVIDER_TYPE` | Session SQL engine. Set to `none` to disable. | `duckdb` |
 | `OPENSTATES_ENABLE_DATAFRAME_DROP` | Allow callers to release session canvases by ID. | `false` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |

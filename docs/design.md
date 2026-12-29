@@ -359,7 +359,7 @@ errors: [
     when: 'Open States did not answer within the per-request timeout — the query is too broad',
     recovery: 'Narrow the search: keep the jurisdiction, add org_classification or district, and drop any include values you do not need.' },
   { reason: 'invalid_page', code: NotFound,
-    when: 'Open States rejected the request as not found — page is past the last page for this query',
+    when: 'The requested page is past the last page for this query.',
     recovery: 'Request a page within the max_page bound returned by a previous call; the error message names the valid range.' },
   { reason: 'rate_limited', code: RateLimited, retryable: true,
     when: 'Open States rate-limited the server or the server spent its daily budget.',
@@ -759,7 +759,7 @@ Pass `jurisdiction` and the exact case-sensitive `session`, for example `{"juris
 
 The loader spools the ZIP privately and streams CSV entries into a DuckDB canvas of its own. Limits are 256 MiB compressed, 1 GiB expanded and 8 MiB for the roster. An import can run for ten minutes, five of them for the download. The archive must contain `bills`. A failed load discards its canvas. The server returns the ID only after staging and describing the tables. An unavailable current roster can leave a usable session without `people`.
 
-A call waits up to 45 seconds, because MCP clients commonly stop waiting at 60. If the import is still running, the reply has `status: "loading"` and no `canvas_id`, and a repeat of the same call collects the result or the failure. Calls for the same archive share one import, and a finished one keeps returning its canvas until that canvas ends. An import that no caller was told to come back for stops when its last caller leaves.
+A call waits up to 45 seconds, because MCP clients commonly stop waiting at 60. If the import is still running, the reply has `status: "loading"` and no `canvas_id`, and a repeat of the same call collects the result or the failure. Calls for the same archive share one import, and a finished one keeps returning its canvas until that canvas ends. A load without the current roster is returned but not reused, so a repeat imports again. An import that no caller was told to come back for stops when its last caller leaves.
 
 A `ready` result carries `canvas_id`, the jurisdiction abbreviation, session, archive `updated_at`, `tables`, `missing_tables` and `notices`. The snapshot can lag API records. A missing table indicates unavailable data. Check the inventory before counting votes or sponsors. CSV values are text and a blank cell is NULL. The loader renames `bill_actions.order` to `action_order`. The optional current roster supplies `id` and available `name`, `current_party`, `current_district` and `current_chamber`. Use a left join from `bill_sponsorships.person_id` or `vote_people.voter_id` to `people.id` to retain unmatched records. Current party cannot establish historical affiliation.
 
@@ -825,7 +825,7 @@ Tool coverage: `openstates_get_jurisdiction` covers the same data for tool-only 
 | `OPENSTATES_API_BASE_URL` | No | API base URL. Defaults to `https://v3.openstates.org` |
 | `OPENSTATES_DAILY_REQUEST_BUDGET` | No | Maximum upstream attempts with the server key per rolling 24 hours (default 250). |
 | `OPENSTATES_REQUEST_TIMEOUT_MS` | No | Per API attempt, including body read. Default 45,000 ms, minimum 1,000 ms. |
-| `OPENSTATES_TOTAL_REQUEST_BUDGET_MS` | No | Across API attempts and backoff. Default 90,000 ms, at least the per-attempt timeout. |
+| `OPENSTATES_TOTAL_REQUEST_BUDGET_MS` | No | Across API attempts and backoff. Default 90,000 ms, at least the per-attempt timeout. People searches by name or for `legislature`, location lookups and committee searches share one deadline of 55 seconds, because MCP clients commonly stop waiting at 60. A per-attempt timeout above 55,000 ms means clients that wait longer, so this budget then applies instead. |
 | `CANVAS_PROVIDER_TYPE` | No | Server default `duckdb`. Set `none` to disable analytics. |
 | `OPENSTATES_ENABLE_DATAFRAME_DROP` | No | Defaults to `false`. Set `true` to register the destructive drop tool. |
 | `CANVAS_DEFAULT_MEMORY_LIMIT_MB` | No | 1,024 MB per engine by default. |
