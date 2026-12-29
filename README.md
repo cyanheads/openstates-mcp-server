@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/openstates-mcp-server</h1>
-  <p><b>Search bills, legislators, committees, and events across all 50 US states, DC, and 5 US territories via MCP. STDIO or Streamable HTTP.</b>
-  <div>10 Tools • 1 Resource • 2 Prompts</div>
+  <p><b>Search US state legislation, read bill text, query session archives with SQL, and find legislators, committees and hearings.</b>
+  <div>14 Tools + 1 Opt-In • 1 Resource • 2 Prompts</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/openstates-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/openstates-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/openstates-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/openstates-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/openstates-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/openstates-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -25,7 +25,7 @@
 
 ## Overview
 
-US state legislatures from Open States: all 50 states, DC, and 5 US territories. Search bills, legislators, committees, and events, and find who represents any location.
+Open States lists all 50 states, DC and five territories. Record coverage varies. American Samoa and the Northern Mariana Islands currently have no listed sessions. Their people update timestamps and those for Guam and the Virgin Islands can be placeholders.
 
 ### Tools
 
@@ -33,14 +33,19 @@ US state legislatures from Open States: all 50 states, DC, and 5 US territories.
 |:---|:---|
 | `openstates_search_bills` | Search state legislative bills across all covered US jurisdictions with full-text search, jurisdiction/session filtering, subject tags, and sponsor lookups |
 | `openstates_get_bill` | Fetch full detail for a specific bill by OCD ID or three-part path (jurisdiction + session + bill_id) |
+| `openstates_get_bill_text` | Read a bill version or supporting document by ID, with character paging |
 | `openstates_search_people` | Search state legislators and officials within a jurisdiction by name, chamber, or district, or fetch specific people by OCD person ID |
-| `openstates_get_legislators_by_location` | Find every legislator representing a geographic coordinate (latitude/longitude) — state legislators and the federal delegation |
-| `openstates_search_committees` | List committees for a jurisdiction (experimental — not all states have coverage) |
+| `openstates_get_legislators_by_location` | Find state legislators and members of Congress at a coordinate |
+| `openstates_search_committees` | Find committees by jurisdiction, chamber, parent or member ID |
 | `openstates_get_committee` | Fetch committee detail by OCD organization ID, with optional membership roster |
 | `openstates_search_events` | Search hearings, floor sessions, and committee meetings (experimental) |
 | `openstates_get_event` | Fetch full event detail including agenda, participants, and media links |
 | `openstates_list_jurisdictions` | List all 56 jurisdictions (50 states, DC, and 5 US territories) covered by Open States with session identifiers and coverage metadata |
 | `openstates_get_jurisdiction` | Fetch full metadata for a specific jurisdiction including all legislative sessions and their identifiers |
+| `openstates_load_session` | Load a session’s public CSV archive for SQL |
+| `openstates_dataframe_describe` | Inspect the available tables, columns and row counts |
+| `openstates_dataframe_query` | Run a read-only SQL query on a loaded session |
+| `openstates_dataframe_drop` | Release a canvas and its tables when the operator enables removal |
 
 ### Resources
 
@@ -69,12 +74,14 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 
 ### `openstates_search_bills` <sub>tool</sub>
 
-- Either `jurisdiction` or `q` is required by the schema — a `q`-only search spans all 56 jurisdictions and exceeds the upstream timeout for a common term, so pairing them is the reliable form
+- Supply `jurisdiction` or `q`. A common term across all jurisdictions can time out. Full-text searches support quoted phrases, `OR` and leading `-`. A bill number searches across sessions unless you specify one. Quote a number-like topic such as `"CO2"` to search the text.
+- Pass up to 20 bill numbers in `identifier`. The notice names overflow and, on a complete page, numbers that matched nothing under the filters. The page size defaults to 20 with identifiers and 10 otherwise.
+- Use a linked person ID or the exact recorded name and case for `sponsor`. Every supplied `subject` must match an exact tag.
 - `query` is an alias for `q`. Send only one spelling.
-- Filters: `session`, `chamber` (`upper`/`lower`), `classification`, `subject` tags, `sponsor`, `sponsor_classification`, and `action_since`/`updated_since`/`created_since` ISO 8601 date filters
+- Filter by session, chamber, classification or sponsor classification. The three `*_since` filters are inclusive. `action_since` uses the written date. `updated_since` and `created_since` normalize timestamps to UTC and assume UTC when no zone is given.
 - `include` inlines sponsorships, actions, votes, abstracts, versions, documents, and related bills — avoids follow-up `openstates_get_bill` calls
 - Each included vote carries its recorded voting `organization` (ID, name, classification) and `motion_classification` when available
-- `sort` defaults to `updated_desc`; `sort=latest_action_desc` surfaces bills currently moving; pagination up to 20 per page (default 10)
+- `sort` defaults to `updated_desc`. Use `latest_action_desc` to surface bills currently moving. The page limit is 20.
 - Empty-result notice echoes every applied filter and names the jurisdiction by name when it isn't recognized
 
 ---
@@ -88,23 +95,34 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 - Each included vote carries its recorded voting `organization` (ID, name, classification) and `motion_classification` when available
 - A missing bill returns `not_found`. For a three-part path, the server checks the jurisdiction’s sessions from cache or with at most one extra request. If the session is unlisted, the error gives the available identifiers. An OCD bill ID skips this check.
 
+Bill search and detail retain linked party and sponsor role, vote sources and action entities when supplied. A party or role on a linked profile can differ from the historical record. Follow action dates for chronology because sequence direction varies by state.
+
+---
+
+### `openstates_get_bill_text` <sub>tool</sub>
+
+Use the same bill lookup as `openstates_get_bill`. Without `document_id`, a single version opens directly. Otherwise choose an ID from `choices`. Pass the same ID with each `nextOffset`. Pages default to 12,000 Unicode code points and accept up to 50,000.
+
+The reader prefers HTML. Deletions that the page marks itself appear as `~~text~~`, and insertions keep `<ins>` or `<u>`. Marks set in a separate stylesheet are lost, and PDF extraction can mix deleted text with current language. Check the original before quoting it. A notice warns when a page may not be the bill text or when a listed link failed. Restart at offset 0 if `sourceUrl` changes between pages. Some sites refuse automated access and scanned PDFs may have no text layer.
+
 ---
 
 ### `openstates_search_people` <sub>tool</sub>
 
 - Either `jurisdiction` or `id` (OCD person IDs) is required — an unscoped search exceeds the upstream timeout even for a name-only query
-- `id` resolves any number of specific OCD person IDs in one call — the IDs that bill sponsorships and committee memberships hand back — and needs no jurisdiction alongside it
+- A jurisdiction limits results to recorded current officeholders. For a former member use the person ID from a bill or vote without a jurisdiction. A missing role is reported as unknown.
+- With `id`, the page size defaults to the number of distinct IDs up to 50. Follow pagination for the rest. A complete page names missing IDs in `unmatchedIds`.
 - `org_classification`: `upper`/`lower`/`executive`/`legislature` (every legislator — both chambers, or the single body in Nebraska and DC; executive officials excluded); omitting it returns every officeholder including executives
-- Case-insensitive substring `name` match, plus `district`; `include` adds offices, links, other_names, other_identifiers, sources
+- Name search matches primary and alternate names, accounts for accent and punctuation variants, and pages distinct people. A notice explains when a broad pattern requires the original spelling and when a very common name can repeat people across pages. For `district`, provide a jurisdiction and copy the exact label from its organizations. Request offices, links, alternate names, other identifiers or sources with `include`.
 - Party is reported on every result but cannot be filtered on
-- Pagination up to 20 per page
+- Other searches default to 10 people. Requests above 50 are served at 50 with a notice.
 
 ---
 
 ### `openstates_get_legislators_by_location` <sub>tool</sub>
 
 - Pass decimal-degree `latitude`/`longitude`; does not geocode addresses
-- Returns both government tiers in one call: state legislators plus the coordinate's two US Senators and one US Representative
+- Returns state legislators and members of Congress, including delegates where applicable. Federal representation varies. At ten results the server checks district and at-large seats. If `truncated` is true, the notice describes which records may be missing.
 - `jurisdiction.classification` (`state` vs `country`) is the tier discriminator — `current_role.org_classification` is not, since it's `upper`/`lower` for a US Senator exactly as for a state senator
 - `stateCount`/`federalCount` enrichment fields report the tier split
 - Out-of-range coordinates fail as `invalid_coordinate`; a location with no coverage returns an empty-result notice
@@ -115,7 +133,8 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 
 - `jurisdiction` is required — the schema rejects an all-states request
 - Filter by `classification` (`committee`/`subcommittee`) and `chamber` (a chamber filter omits joint committees); `parent` scopes to one committee's subcommittees
-- `include=memberships` returns the full roster with member roles
+- Supply `member_id` as an array of person IDs to find assignments. The server reads one page per 20 committees before cache hits, then paginates the matches. Only matching memberships appear unless you request `include=memberships` for full rosters. A missing ID can reflect incomplete coverage.
+- Search looks up chamber classifications by parent organization ID in the jurisdiction metadata. A top-level `parent_id` can point to a chamber or legislature. A subcommittee can point to a parent committee.
 - Experimental: Open States is working to restore committee support and not all states have coverage — the output's `coverageNote` field always documents this
 - Pagination up to 20 per page
 
@@ -132,9 +151,9 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 ### `openstates_search_events` <sub>tool</sub>
 
 - `jurisdiction` is required — the events endpoint has no all-states search
-- `after`/`before` scope to an ISO 8601 date range; `require_bills=true` filters to events with a bill on the agenda
-- `include` adds meeting context through `agenda` and `participants`. Agenda references retain their names and types and include supplied bill, organization, person, and vote IDs. Linked bills may also carry an identifier and session, and linked organizations may carry a classification
-- Experimental: most states don't publish event data — an empty unfiltered result may mean no coverage, not no events; an empty filtered result (`require_bills`, `after`, `before`) names those filters in its notice
+- Results are oldest first. Use `after` for upcoming hearings. Timestamp comparisons are exclusive. Unzoned times use UTC. A date-only `after` includes that day, except all-day events recorded without a time, and a date-only `before` excludes it.
+- Search with `removed: true` separately for entries that left the calendar, including past hearings. A deleted record alone does not establish cancellation. Reposted hearings can have distinct IDs.
+- `require_bills=true` selects events with linked bills. Request `agenda` and `participants` to see roles, related entities, bill titles and linked IDs. Both event tools preserve `deleted` and `all_day` when available.
 - Pagination up to 20 per page
 
 ---
@@ -151,7 +170,7 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 
 - Returns all 56 jurisdictions (50 states, DC, and 5 US territories) in one default call — pages are merged server-side, since the upstream `per_page` ceiling of 52 no longer covers the full set
 - `classification` filter defaults to `state`
-- `include=legislative_sessions` returns every historical and current session identifier — required before filtering bill searches by session, since formats vary by state (e.g., `2025`, `2025-2026`, `2025rs`, `2025s1`)
+- Choose a smaller `per_page` to page manually. `include=legislative_sessions` adds session identifiers, dates and available CSV downloads.
 - `include=organizations`/`latest_runs` add chamber/executive-body and scraper-run metadata
 
 ---
@@ -160,8 +179,26 @@ Plugin installs and the `.mcpb` bundle pick it up from `skills/`; MCP clients th
 
 - Fetch one jurisdiction by OCD-ID, state name, or two-letter abbreviation
 - `jurisdiction` is an alias for `jurisdiction_id`. Send only one spelling.
-- `include=legislative_sessions` returns all session identifiers with date ranges
+- Use `include=legislative_sessions` for session IDs, date ranges and archive URLs with export timestamps. `include=organizations` adds each chamber’s district labels, roles, division IDs and seat counts where available.
 - `not_found` when the identifier doesn't resolve
+
+---
+
+### Session SQL
+
+Call `openstates_load_session` with a jurisdiction and an exact session, for example `{"jurisdiction":"co","session":"2025A"}`. While `status` is `loading`, repeat the same call. Once it is `ready`, the result includes the archive timestamp, `canvas_id`, tables, columns and row counts. Loading the same snapshot again returns the same canvas while it lasts. Check missing files before drawing conclusions.
+
+Use `openstates_dataframe_describe` with the returned ID to inspect the schema. Pass that ID and a read-only `sql` statement to `openstates_dataframe_query`. CSV fields are text and blank cells are NULL. This query keeps sponsors who are absent from the current roster.
+
+```sql
+SELECT p.current_party, count(*) AS sponsorships
+FROM bill_sponsorships s
+LEFT JOIN people p ON p.id = s.person_id
+GROUP BY p.current_party
+ORDER BY sponsorships DESC, p.current_party
+```
+
+The snapshot may lag individual bill records. Current party does not establish historical affiliation. If a result is truncated, page with a stable order, `LIMIT` and `OFFSET`. Reload an expired canvas. `openstates_dataframe_drop` releases a canvas early when enabled. The desktop bundle omits native DuckDB bindings. Use the hosted server, npm package or Docker image for SQL.
 
 ---
 
@@ -192,25 +229,15 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Open States-specific:
 
-- Full Open States v3 API coverage: bills, people, committees, events, and jurisdictions
-- Dual lookup modes on the bill fetcher (OCD ID or jurisdiction + session + bill identifier)
-- Geo-based legislator lookup via the Open States people-by-geo endpoint, spanning both state and federal tiers
-- Server-level instructions prime the agent with session-discovery workflow and `include` parameter strategy before any tool call
-- `OPENSTATES_DAILY_REQUEST_BUDGET` limits upstream attempts with the configured server key. Both key paths use the same deadlines
-- Every tool and the jurisdiction resource can fail with `rate_limited` when Open States' per-minute or daily cap, or the server's own daily budget, is reached: the error is retryable, carries `retryAfter` (seconds) when the wait is known, and costs one attempt rather than a retry loop
+- Open States v3 requests use the server’s configured key. Public document and archive downloads receive no API credentials.
+- Each uncached API attempt counts toward `OPENSTATES_DAILY_REQUEST_BUDGET`. A `rate_limited` error carries `retryAfter` in seconds when the reset time is known. The server does not retry that response within the same call.
 
 Agent-friendly output:
 
 - Empty-result recovery: search tools echo the applied filters and suggest how to broaden when no results are returned
 - Experimental coverage notes (`coverageNote`) on committee and event tools — surfaces the limitation instead of a silent empty result
-- `include` parameter pattern across all search and get tools — avoids N+1 follow-up calls for common research workflows
-- Source and reference URLs can omit `note`. Top-level HTTP(S) links use the URL as their Markdown label when the note is absent or empty
-
-### Using your own Open States key
-
-Every tool accepts an optional `openstatesApiKey`. For example, call `openstates_search_bills` with `{"jurisdiction":"wa","q":"housing","openstatesApiKey":"<your key>"}` to use your own quota after the shared budget runs out. Omit it or leave it blank for the server key. The jurisdiction resource always uses the server key.
-
-Use only trusted clients and servers. Clients may retain tool arguments, and the configured API endpoint receives the key in the `X-API-KEY` header. Public results share a cache by URL within the existing tenant scope. Cache hits spend no quota and do not validate keys. A rejected key returns `invalid_api_key` without falling back. Check your key or omit it. For `rate_limited`, wait for the active key’s limit to reset.
+- Tools with `include` accept arrays or comma-separated values. Unknown options fail validation.
+- Source and reference URLs can omit `note`. Top-level HTTP(S) links use the URL as their Markdown label when the note is absent or empty.
 
 ## Getting started
 
@@ -299,7 +326,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 OPENSTATES_API_KEY=your-key bun run s
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - An Open States API key — register free at [open.pluralpolicy.com](https://open.pluralpolicy.com/accounts/profile/).
 
 ### Installation
@@ -331,7 +358,7 @@ cp .env.example .env
 
 ## Configuration
 
-All configuration is validated at startup via Zod schemas in `src/config/server-config.ts`. Key environment variables:
+Set the following environment variables on the server.
 
 | Variable | Description | Default |
 |:---|:---|:---|
@@ -340,6 +367,8 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `OPENSTATES_DAILY_REQUEST_BUDGET` | Maximum upstream attempts with the server key per rolling 24 hours. Once spent, uncached requests with that key are rejected before the request is issued as `rate_limited` with `retryAfter`, so an over-budget call costs nothing upstream. The default matches the v3 free-tier daily cap — raise it if your key's tier allows more. | `250` |
 | `OPENSTATES_REQUEST_TIMEOUT_MS` | Per-attempt upstream deadline in milliseconds (minimum `1000`). Expiry is non-retryable, so a request that cannot complete costs one wait rather than four. Open States answers a scoped query anywhere from under a second to ~57s and its own gateway gives up near 60s — lower this to fail sooner, raise it to wait out a slow query. | `45000` |
 | `OPENSTATES_TOTAL_REQUEST_BUDGET_MS` | Wall-clock ceiling in milliseconds for one call across every retry attempt and the backoff between them. Must be at least `OPENSTATES_REQUEST_TIMEOUT_MS`; startup rejects a lower value. | `90000` |
+| `CANVAS_PROVIDER_TYPE` | Session SQL engine. Set to `none` to disable. | `duckdb` |
+| `OPENSTATES_ENABLE_DATAFRAME_DROP` | Allow callers to release session canvases by ID. | `false` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_SESSION_MODE` | HTTP session mode: `auto`, `stateful`, or `stateless`. `src/index.ts` declares `stateless` via `createApp({ sessionMode })` — no tool suspends for caller input, so no session state is needed. Setting this overrides the declaration; the framework schema default is `auto`, which resolves to stateful. | `stateless` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
@@ -405,7 +434,7 @@ The Dockerfile defaults to HTTP transport, explicitly sets `MCP_SESSION_MODE=sta
 |:---|:---|
 | `src/index.ts` | `createApp()` entry point — registers tools, resources, prompts, and inits the Open States service. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Ten tools across bills, people, committees, events, and jurisdictions. |
+| `src/mcp-server/tools` | Tool definitions and shared input and rendering helpers. |
 | `src/mcp-server/resources` | Resource definitions. Jurisdiction metadata resource. |
 | `src/mcp-server/prompts` | Prompt definitions. Bill research and legislator profile prompts. |
 | `src/services/openstates` | Open States API v3 service layer — HTTP client, request handling, domain types. |

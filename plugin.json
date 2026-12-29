@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "openstates-mcp-server",
   "version": "0.5.1",
-  "description": "Search bills, legislators, committees, and events across all 50 US states, DC, and 5 US territories via MCP. STDIO or Streamable HTTP.",
+  "description": "Search US state legislation, read bill text, query session archives with SQL, and find legislators, committees and hearings.",
   "author": {
     "name": "Casey Hand",
     "email": "casey@caseyjhand.com",
